@@ -11,6 +11,7 @@ from qfluentwidgets import (
     CaptionLabel,
     CardWidget,
     FluentIcon,
+    LineEdit,
     PrimaryPushButton,
     PushButton,
     RadioButton,
@@ -34,6 +35,8 @@ class MacOSPage(ScrollArea):
         self.tr_mgr = translator
         self._last_versions: List[Dict[str, Any]] = []
         self._last_snapshot: Optional[Dict[str, Any]] = None
+        self._last_snapshot_version: Optional[str] = None
+        self._syncing = False
         self.setObjectName("macosPage")
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -64,6 +67,27 @@ class MacOSPage(ScrollArea):
         self.root_layout.addWidget(self.versions_card)
 
         self._btn_group = QButtonGroup(self)
+        self._btn_group.buttonClicked.connect(self._on_version_clicked)
+
+        # Advanced: exact Darwin version (optional, overrides the selected major version)
+        self.custom_card = CardWidget(self.container)
+        custom_lay = QHBoxLayout(self.custom_card)
+        custom_lay.setContentsMargins(20, 12, 20, 12)
+        custom_lay.setSpacing(12)
+        custom_text = QVBoxLayout()
+        custom_text.setSpacing(2)
+        self.custom_title = StrongBodyLabel("", self.custom_card)
+        self.custom_desc = CaptionLabel("", self.custom_card)
+        self.custom_desc.setWordWrap(True)
+        custom_text.addWidget(self.custom_title)
+        custom_text.addWidget(self.custom_desc)
+        self.custom_version_edit = LineEdit(self.custom_card)
+        self.custom_version_edit.setClearButtonEnabled(True)
+        self.custom_version_edit.setFixedWidth(260)
+        custom_lay.addLayout(custom_text, 1)
+        custom_lay.addWidget(self.custom_version_edit, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.custom_card.hide()
+        self.root_layout.addWidget(self.custom_card)
 
         # Action row
         action_row = QHBoxLayout()
@@ -125,6 +149,9 @@ class MacOSPage(ScrollArea):
         self.next_btn.setText(t("macos.next_btn"))
         self.active_hw_title.setText(t("macos.active_hw_title"))
         self.disabled_title.setText(t("macos.disabled_title"))
+        self.custom_title.setText(t("macos.custom_title"))
+        self.custom_desc.setText(t("macos.custom_desc"))
+        self.custom_version_edit.setPlaceholderText(t("macos.custom_placeholder"))
         if self._last_versions and self._last_snapshot:
             self.update_state(self._last_versions, self._last_snapshot)
 
@@ -132,6 +159,7 @@ class MacOSPage(ScrollArea):
         self.apply_btn.setEnabled(not busy)
         self.reselect_hw_btn.setEnabled(not busy)
         self.next_btn.setEnabled(not busy)
+        self.custom_version_edit.setEnabled(not busy)
 
     def _clear_versions(self) -> None:
         for btn in list(self._btn_group.buttons()):
@@ -145,11 +173,14 @@ class MacOSPage(ScrollArea):
     def update_state(
         self, versions: List[Dict[str, Any]], snapshot: Dict[str, Any]
     ) -> None:
+        prev_version = self._last_snapshot_version
         self._last_versions = versions
         self._last_snapshot = snapshot
+        self._last_snapshot_version = snapshot.get("macos_version") if snapshot else None
         if not versions:
             self.empty_label.show()
             self.versions_card.hide()
+            self.custom_card.hide()
             self.apply_btn.hide()
             self.reselect_hw_btn.hide()
             self.next_btn.hide()
@@ -161,6 +192,7 @@ class MacOSPage(ScrollArea):
         zh = self.tr_mgr.is_zh
         self.empty_label.hide()
         self.versions_card.show()
+        self.custom_card.show()
         self.apply_btn.show()
         self.reselect_hw_btn.show()
         self.next_btn.show()
@@ -200,6 +232,21 @@ class MacOSPage(ScrollArea):
 
             self.versions_layout.addWidget(row)
 
+        # Echo the applied version only when it really changed, so unsaved typing survives
+        # unrelated refreshes (language switch, layout-id change ...)
+        current_version = self._last_snapshot_version
+        if current_version != prev_version:
+            exact = (
+                str(current_version)
+                if current_version and not str(current_version).endswith(".99.99")
+                else ""
+            )
+            self._syncing = True
+            try:
+                self.custom_version_edit.setText(exact)
+            finally:
+                self._syncing = False
+
         customized = snapshot.get("customized_hardware") or {}
         active_lines: List[str] = []
         gpus = list((customized.get("GPU") or {}).keys())
@@ -228,7 +275,17 @@ class MacOSPage(ScrollArea):
         else:
             self.disabled_body.setText(t("macos.no_disabled"))
 
+    def _on_version_clicked(self, _button: Any) -> None:
+        # Picking a major version discards a previously typed exact version
+        if self._syncing:
+            return
+        self.custom_version_edit.clear()
+
     def _on_apply(self) -> None:
+        custom_text = self.custom_version_edit.text().strip()
+        if custom_text:
+            self.version_applied.emit(custom_text)
+            return
         checked = self._btn_group.checkedButton()
         if checked is not None:
             darwin_ver = str(checked.property("darwin_version"))

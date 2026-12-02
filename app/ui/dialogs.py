@@ -16,32 +16,45 @@ from qfluentwidgets import (
 )
 
 from app.core_adapter import PromptRequest
+from app.i18n import Translator
 
 
-def _translate_prompt_title(prompt: str) -> str:
+def _resolve_translator(translator: Optional[Translator]) -> Translator:
+    """Fall back to Simplified Chinese when no translator is supplied (backward compatible)."""
+    return translator if translator is not None else Translator("zh_CN")
+
+
+def _translate_prompt_title(prompt: str, translator: Optional[Translator] = None) -> str:
+    t = _resolve_translator(translator).t
     lower = prompt.lower()
     if "uefi" in lower:
-        return "BIOS 启动模式确认"
+        return t("prompt.title_uefi")
     if "gpu" in lower:
-        return "选择显卡配置方案"
+        return t("prompt.title_gpu")
     if "wi-fi" in lower or "wifi" in lower:
-        return "选择 Intel Wi-Fi 驱动方案"
+        return t("prompt.title_wifi")
     if "bluetooth" in lower:
-        return "选择蓝牙设备"
+        return t("prompt.title_bluetooth")
     if "force load" in lower:
-        return "确认是否强制加载不兼容驱动"
-    return "内核需要你做个选择"
+        return t("prompt.title_force_load")
+    return t("prompt.title_default")
 
 
 class CorePromptDialog(MessageBoxBase):
     """Modal Fluent dialog for interactive decisions requested by OpCore-Simplify."""
 
-    def __init__(self, req: PromptRequest, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        req: PromptRequest,
+        parent: Optional[QWidget] = None,
+        translator: Optional[Translator] = None,
+    ) -> None:
         super().__init__(parent)
         self.req = req
+        self.tr_mgr = _resolve_translator(translator)
         self._selected_value = req.default_value
 
-        self.titleLabel = SubtitleLabel(_translate_prompt_title(req.prompt), self)
+        self.titleLabel = SubtitleLabel(_translate_prompt_title(req.prompt, self.tr_mgr), self)
         self.viewLayout.addWidget(self.titleLabel)
 
         # Show concise upstream context
@@ -66,7 +79,7 @@ class CorePromptDialog(MessageBoxBase):
             opt_layout.setContentsMargins(0, 6, 0, 6)
             opt_layout.setSpacing(8)
             for idx, (val, label) in enumerate(req.options):
-                rb = RadioButton(label, opt_container)
+                rb = RadioButton(self._option_label(req.kind, val, label), opt_container)
                 rb.setProperty("return_value", val)
                 if val == req.default_value or (idx == 0 and not req.default_value):
                     rb.setChecked(True)
@@ -79,9 +92,17 @@ class CorePromptDialog(MessageBoxBase):
             self._input_edit.setText(req.default_value)
             self.viewLayout.addWidget(self._input_edit)
 
-        self.yesButton.setText("确定")
-        self.cancelButton.setText("使用推荐默认值")
+        self.yesButton.setText(self.tr_mgr.t("prompt.ok_btn"))
+        self.cancelButton.setText(self.tr_mgr.t("prompt.default_btn"))
         self.widget.setMinimumWidth(520)
+
+    def _option_label(self, kind: str, value: object, label: str) -> str:
+        """Render core yes/no options in the current UI language."""
+        if kind == "yes_no":
+            key = str(value).strip().lower()
+            if key in ("yes", "no"):
+                return self.tr_mgr.t(f"prompt.option_{key}")
+        return label
 
     def get_answer(self) -> str:
         if self._input_edit is not None:
@@ -95,8 +116,15 @@ class CorePromptDialog(MessageBoxBase):
 class DetailErrorDialog(MessageBoxBase):
     """Readable error dialog with scrollable stack/log details."""
 
-    def __init__(self, title: str, detail: str, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        title: str,
+        detail: str,
+        parent: Optional[QWidget] = None,
+        translator: Optional[Translator] = None,
+    ) -> None:
         super().__init__(parent)
+        self.tr_mgr = _resolve_translator(translator)
         self.titleLabel = SubtitleLabel(title, self)
         self.viewLayout.addWidget(self.titleLabel)
 
@@ -106,6 +134,6 @@ class DetailErrorDialog(MessageBoxBase):
         self.detailBox.setFixedHeight(240)
         self.viewLayout.addWidget(self.detailBox)
 
-        self.yesButton.setText("我知道了")
+        self.yesButton.setText(self.tr_mgr.t("error.ack_btn"))
         self.cancelButton.hide()
         self.widget.setMinimumWidth(540)

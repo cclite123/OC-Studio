@@ -8,25 +8,32 @@ import io
 import os
 import re
 import shutil
-import socket
-import ssl
+import stat
+import subprocess
 import sys
+import tempfile
 import threading
 import time
-import urllib.error
 import urllib.request
-from contextlib import contextmanager
+import zipfile
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from app.config import AppSettings, get_app_root, get_core_dir
+from app.config import AppSettings, get_core_dir, get_data_dir, get_tools_dir
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
+_DARWIN_VERSION_RE = re.compile(r"^(\d+)(?:\.(\d+)(?:\.(\d+))?)?$")
+_TOOL_EXECUTE_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
 
 
 class CoreAbortError(RuntimeError):
     """Raised instead of sys.exit() when upstream core aborts due to incompatible hardware."""
+
+
+class CoreCancelledError(CoreAbortError):
+    pass
 
 
 @dataclass
@@ -43,11 +50,12 @@ class PromptRequest:
 class CoreEventBridge:
     """Thread-safe callback hub bridging core stdout/progress/prompts to the Qt UI."""
 
-    def __init__(self) -> None:
+    def __init__(self, cancel_event: Optional[threading.Event] = None) -> None:
         self.on_log: Optional[Callable[[str], None]] = None
         self.on_build_progress: Optional[Callable[[str, List[str], int, bool], None]] = None
         self.on_download_progress: Optional[Callable[[int, str, float, float], None]] = None
         self.on_prompt: Optional[Callable[[PromptRequest], str]] = None
+        self.cancel_event = cancel_event
         self._lock = threading.Lock()
         self._recent_lines: List[str] = []
         self.notices: List[str] = []
@@ -88,6 +96,8 @@ class CoreEventBridge:
             self.on_download_progress(percent, speed_str, downloaded_mb, total_mb)
 
     def handle_request_input(self, prompt: str) -> str:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise CoreCancelledError("用户取消了操作")
         clean_prompt = ANSI_RE.sub("", prompt or "").strip()
         recent = self.get_recent_lines(35)
 
@@ -121,7 +131,7 @@ class CoreEventBridge:
                 prompt=prompt,
                 context_lines=recent[-20:],
                 kind="yes_no",
-                options=[("yes", "是 (Yes)"), ("no", "否 (No)")],
+                options=[("yes", "yes"), ("no", "no")],
                 default_value=default,
             )
 
@@ -169,9 +179,8 @@ class CoreEventBridge:
 class _StdoutRedirector(io.TextIOBase):
     """Capture stdout from core scripts and forward lines to CoreEventBridge."""
 
-    def __init__(self, bridge: CoreEventBridge, original: Any) -> None:
+    def __init__(self, bridge: CoreEventBridge) -> None:
         self._bridge = bridge
-        self._original = original
         self._buffer = ""
 
     def write(self, s: str) -> int:
@@ -184,12 +193,112 @@ class _StdoutRedirector(io.TextIOBase):
         return len(s)
 
     def flush(self) -> None:
-        if self._buffer.strip():
-            self._bridge.push_log(self._buffer)
-            self._buffer = ""
+        line, self._buffer = self._buffer, ""
+        if line.strip():
+            self._bridge.push_log(line)
 
     def isatty(self) -> bool:
         return False
+
+
+class _ThreadLocalStdout:
+    _lock = threading.RLock()
+
+    def __init__(self, original: Any) -> None:
+        self._original = original
+        self._local = threading.local()
+        self._active_count = 0
+
+    def _stream(self) -> Any:
+        return getattr(self._local, "redirector", None) or self._original
+
+    def write(self, text: str) -> int:
+        stream = self._stream()
+        return stream.write(text) if stream is not None else len(text)
+
+    def writelines(self, lines: Iterable[str]) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush(self) -> None:
+        stream = self._stream()
+        if stream is not None:
+            stream.flush()
+
+    def isatty(self) -> bool:
+        stream = self._stream()
+        return stream is not None and stream.isatty()
+
+    def __getattr__(self, name: str) -> Any:
+        stream = self._stream()
+        if stream is None:
+            raise AttributeError(name)
+        return getattr(stream, name)
+
+    @classmethod
+    @contextmanager
+    def capture(cls, bridge: CoreEventBridge):
+        redirector = _StdoutRedirector(bridge)
+        with cls._lock:
+            proxy = sys.stdout
+            if not isinstance(proxy, cls):
+                proxy = cls(proxy)
+                sys.stdout = proxy
+            previous = getattr(proxy._local, "redirector", None)
+            proxy._local.redirector = redirector
+            proxy._active_count += 1
+        try:
+            yield
+        finally:
+            try:
+                redirector.flush()
+            finally:
+                with cls._lock:
+                    proxy._local.redirector = previous
+                    proxy._active_count -= 1
+                    if proxy._active_count == 0 and sys.stdout is proxy:
+                        sys.stdout = proxy._original
+
+
+def _platform_tool_names(name: str) -> Tuple[str, ...]:
+    if sys.platform == "win32":
+        return (f"{name}.exe",)
+    if sys.platform.startswith("linux"):
+        return (f"{name}.linux", name)
+    return (name,)
+
+
+def _make_tool_executable(path: Path) -> None:
+    if os.name != "nt" and not os.access(path, os.X_OK):
+        if path.is_symlink():
+            _install_tool(path, path)
+        else:
+            path.chmod(path.stat().st_mode | _TOOL_EXECUTE_BITS)
+
+
+def _install_tool(source: Path, destination: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix=".ocs-tool-", dir=destination.parent) as staging:
+        staged = Path(staging) / destination.name
+        shutil.copyfile(source, staged)
+        if os.name != "nt":
+            staged.chmod(staged.stat().st_mode | _TOOL_EXECUTE_BITS)
+        os.replace(staged, destination)
+
+
+def _reuse_core_tool(tools_dir: Path, names: Tuple[str, ...]) -> Optional[Path]:
+    for name in names:
+        target = tools_dir / name
+        if target.is_file():
+            _make_tool_executable(target)
+            return target
+    scripts_dir = get_core_dir() / "Scripts"
+    for name in names:
+        source = scripts_dir / name
+        if source.is_file():
+            target = tools_dir / name
+            _install_tool(source, target)
+            return target
+    return None
 
 
 def _should_use_mirror(url: str) -> bool:
@@ -208,16 +317,16 @@ class CoreAdapter:
     """Non-invasive runtime bridge to upstream OpCore-Simplify."""
 
     _hooks_installed = False
-    _active_bridge: Optional[CoreEventBridge] = None
-    _active_settings: Optional[AppSettings] = None
+    _runtime_local = threading.local()
+    _hooks_lock = threading.Lock()
+    _efi_publish_lock = threading.Lock()
 
     def __init__(self, settings: AppSettings, bridge: CoreEventBridge) -> None:
         self.settings = settings
         self.bridge = bridge
+        self._cancel_event = threading.Event()
+        self.bridge.cancel_event = self._cancel_event
         self._ensure_core_loaded()
-
-        CoreAdapter._active_bridge = bridge
-        CoreAdapter._active_settings = settings
 
         # Instantiate upstream modules
         from Scripts import (
@@ -240,29 +349,38 @@ class CoreAdapter:
         self.chipset_data = chipset_data
         self.codec_layouts = codec_layouts
 
-        self.u = utils.Utils("OC-Studio")
-        self.u.clean_temporary_dir()
-        self.ac = acpi_guru.ACPIGuru()
-        self.c = compatibility_checker.CompatibilityChecker()
-        self.co = config_prodigy.ConfigProdigy()
-        self.o = gathering_files.gatheringFiles()
-        self.h = hardware_customizer.HardwareCustomizer()
-        self.k = kext_maestro.KextMaestro()
-        self.s = smbios.SMBIOS()
-        self.v = report_validator.ReportValidator()
-        self.r = run.Run()
+        tools_dir = get_tools_dir()
+        tools_dir.mkdir(parents=True, exist_ok=True)
+        with self._capture_stdout():
+            self.u = utils.Utils("OC-Studio")
+            self.ac = acpi_guru.ACPIGuru()
+            self.c = compatibility_checker.CompatibilityChecker()
+            self.co = config_prodigy.ConfigProdigy()
+            self.o = gathering_files.gatheringFiles()
+            self.h = hardware_customizer.HardwareCustomizer()
+            self.k = kext_maestro.KextMaestro()
+            self.s = smbios.SMBIOS()
+            self.v = report_validator.ReportValidator()
+            self.r = run.Run()
+        self.s.script_dir = str(tools_dir)
 
         # Bind non-invasive instance hook so pre-selected audio layout ID is used during build
         self._orig_select_audio_layout = self.co.select_audio_codec_layout
         self.co.select_audio_codec_layout = self._patched_select_audio_codec_layout
 
         # Keep downloaded caches outside core/ so upstream submodule stays clean
-        ock_dir = str(get_app_root() / "OCK_Files")
+        ock_dir = str(get_data_dir() / "OCK_Files")
         self.o.ock_files_dir = ock_dir
         self.o.download_history_file = os.path.join(ock_dir, "history.json")
+        self.o.kext.ock_files_dir = ock_dir
         self.k.ock_files_dir = ock_dir
-        self.s.g.ock_files_dir = ock_dir
-        self.s.g.download_history_file = os.path.join(ock_dir, "history.json")
+        self.s.g = self.o
+        self.co.smbios = self.s
+        self.co.g = self.o
+        if hasattr(self.ac, "smbios"):
+            self.ac.smbios = self.s
+        if hasattr(self.ac, "g"):
+            self.ac.g = self.o
 
         # Workflow state
         self.report_path: Optional[str] = None
@@ -284,7 +402,19 @@ class CoreAdapter:
 
     def update_settings(self, settings: AppSettings) -> None:
         self.settings = settings
-        CoreAdapter._active_settings = settings
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def reset_cancel(self) -> None:
+        self._cancel_event.clear()
+
+    def is_cancelled(self) -> bool:
+        return self._cancel_event.is_set()
+
+    def _check_cancelled(self) -> None:
+        if self.is_cancelled():
+            raise CoreCancelledError("用户取消了操作")
 
     @property
     def result_dir(self) -> str:
@@ -300,17 +430,25 @@ class CoreAdapter:
         if core_dir not in sys.path:
             sys.path.insert(0, core_dir)
 
-        if not cls._hooks_installed:
-            cls._install_runtime_hooks()
-            cls._hooks_installed = True
+        with cls._hooks_lock:
+            if not cls._hooks_installed:
+                cls._install_runtime_hooks()
+                cls._hooks_installed = True
 
     @classmethod
     def _install_runtime_hooks(cls) -> None:
-        from Scripts import resource_fetcher, utils
+        from Scripts import dsdt, gathering_files, resource_fetcher, smbios, utils
+
+        def _get_adapter() -> Optional[CoreAdapter]:
+            return getattr(cls._runtime_local, "adapter", None)
+
+        def _get_bridge() -> Optional[CoreEventBridge]:
+            adapter = _get_adapter()
+            return adapter.bridge if adapter else None
 
         # --- Hook Utils ---
         def _hook_head(self_u: Any, text: Any = None, width: int = 68, resize: bool = True) -> None:
-            bridge = cls._active_bridge
+            bridge = _get_bridge()
             if bridge and text:
                 bridge.push_log(f"── {text} ──")
 
@@ -320,7 +458,7 @@ class CoreAdapter:
         def _hook_progress_bar(
             self_u: Any, title: str, steps: List[str], current_step_index: int, done: bool = False
         ) -> None:
-            bridge = cls._active_bridge
+            bridge = _get_bridge()
             if bridge:
                 bridge.emit_build_progress(title, steps, current_step_index, done)
                 if done:
@@ -329,13 +467,13 @@ class CoreAdapter:
                     bridge.push_log(f"[步骤 {current_step_index + 1}/{len(steps)}] {steps[current_step_index]}...")
 
         def _hook_request_input(self_u: Any, prompt: str = "Press Enter to continue...") -> str:
-            bridge = cls._active_bridge
+            bridge = _get_bridge()
             if bridge:
                 return bridge.handle_request_input(prompt)
             return ""
 
         def _hook_exit_program(self_u: Any) -> None:
-            bridge = cls._active_bridge
+            bridge = _get_bridge()
             recent = bridge.get_recent_lines(12) if bridge else []
             detail = "\n".join(recent) if recent else "硬件不满足 macOS 安装要求，流程已中止。"
             raise CoreAbortError(detail)
@@ -361,8 +499,9 @@ class CoreAdapter:
             return opener.open(req, timeout=timeout)
 
         def _hook_make_request(self_rf: Any, resource_url: str, timeout: int = 15) -> Any:
-            settings = cls._active_settings
-            bridge = cls._active_bridge
+            adapter = _get_adapter()
+            settings = adapter.settings if adapter else None
+            bridge = _get_bridge()
             proxy = settings.http_proxy.strip() if settings else ""
             mirror = settings.get_active_mirror_prefix() if settings else ""
 
@@ -372,20 +511,29 @@ class CoreAdapter:
             candidates.append((resource_url, False))
 
             for url, is_mirror in candidates:
+                if adapter:
+                    adapter._check_cancelled()
                 try:
                     if is_mirror and bridge:
                         bridge.push_log(f"使用加速镜像拉取: {url}")
                     return _open_url(self_rf, url, timeout=timeout, proxy=proxy)
-                except (socket.timeout, ssl.SSLError, urllib.error.URLError, socket.gaierror, Exception) as exc:
+                except CoreCancelledError:
+                    raise
+                except Exception as exc:
+                    if adapter:
+                        adapter._check_cancelled()
                     if is_mirror and bridge:
                         bridge.push_log(f"镜像访问失败 ({exc})，自动回退直连...")
                     elif bridge:
                         bridge.push_log(f"请求失败 ({url}): {exc}")
+            if adapter:
+                adapter._check_cancelled()
             return None
 
         def _hook_download_with_progress(self_rf: Any, response: Any, local_file: Any) -> str:
             sha256 = hashlib.sha256()
-            bridge = cls._active_bridge
+            bridge = _get_bridge()
+            cancel_event = bridge.cancel_event if bridge else None
             total_header = response.getheader("Content-Length")
             total_size = int(total_header) if total_header and total_header.isdigit() else 0
             bytes_downloaded = 0
@@ -396,7 +544,13 @@ class CoreAdapter:
             speed_str = "-- KB/s"
 
             while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    response.close()
+                    raise CoreCancelledError("用户取消了操作")
                 chunk = response.read(self_rf.buffer_size)
+                if cancel_event is not None and cancel_event.is_set():
+                    response.close()
+                    raise CoreCancelledError("用户取消了操作")
                 if not chunk:
                     break
                 local_file.write(chunk)
@@ -442,16 +596,146 @@ class CoreAdapter:
         resource_fetcher.ResourceFetcher._make_request = _hook_make_request
         resource_fetcher.ResourceFetcher._download_with_progress = _hook_download_with_progress
 
+        check_macserial_original = smbios.SMBIOS.check_macserial
+
+        def _hook_check_macserial(self_s: Any, retry_count: int = 0) -> str:
+            adapter = _get_adapter()
+            if adapter:
+                adapter._check_cancelled()
+            tools_dir = get_tools_dir()
+            tools_dir.mkdir(parents=True, exist_ok=True)
+            self_s.script_dir = str(tools_dir)
+            binary = _reuse_core_tool(tools_dir, _platform_tool_names("macserial"))
+            if binary is not None:
+                return str(binary)
+            ock_dir = str(get_data_dir() / "OCK_Files")
+            self_s.g.ock_files_dir = ock_dir
+            self_s.g.download_history_file = os.path.join(ock_dir, "history.json")
+            return check_macserial_original(self_s, retry_count)
+
+        smbios.SMBIOS.check_macserial = _hook_check_macserial
+
+        move_product_original = gathering_files.gatheringFiles.move_bootloader_kexts_to_product_directory
+
+        def _hook_move_product(self_g: Any, product_name: str, working_dir: str) -> bool:
+            if "OpenCore" in product_name:
+                tools_dir = get_tools_dir()
+                tools_dir.mkdir(parents=True, exist_ok=True)
+                extracted = Path(working_dir) / "extracted"
+                for source in sorted(extracted.rglob("*")):
+                    name = source.name
+                    if not source.is_file():
+                        continue
+                    if name.startswith(("macserial", "ocvalidate")):
+                        _install_tool(source, tools_dir / name)
+                    if "macserial" in name and not name.startswith("."):
+                        source.unlink()
+            return move_product_original(self_g, product_name, working_dir)
+
+        def _hook_check_iasl(self_dsdt: Any, legacy: bool = False, try_downloading: bool = True) -> Optional[str]:
+            tools_dir = get_tools_dir()
+            tools_dir.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "win32":
+                names = ("iasl-legacy.exe" if legacy else "iasl.exe",)
+            elif legacy:
+                names = ("iasl-legacy",)
+            else:
+                names = ("iasl-dev", "iasl-stable", "iasl")
+            _reuse_core_tool(tools_dir, _platform_tool_names("acpidump"))
+            target = _reuse_core_tool(tools_dir, names)
+            if target or not try_downloading:
+                return str(target) if target else None
+
+            try:
+                if sys.platform == "darwin":
+                    url = self_dsdt.iasl_url_macOS_legacy if legacy else self_dsdt.iasl_url_macOS
+                elif sys.platform.startswith("linux"):
+                    url = self_dsdt.iasl_url_linux_legacy if legacy else self_dsdt.iasl_url_linux
+                elif sys.platform == "win32":
+                    url = self_dsdt.iasl_url_windows_legacy if legacy else self_dsdt.get_latest_iasl()
+                else:
+                    raise ValueError("不支持当前平台的 iasl")
+                if not url:
+                    raise ValueError("未找到 iasl 下载地址")
+                with tempfile.TemporaryDirectory(prefix=".ocs-iasl-", dir=tools_dir) as staging:
+                    self_dsdt._download_and_extract(staging, url)
+            except CoreCancelledError:
+                raise
+            except Exception as exc:
+                print(f"获取 iasl 失败：{exc}")
+            return self_dsdt.check_iasl(legacy=legacy, try_downloading=False)
+
+        def _hook_download_iasl(self_dsdt: Any, temp: str, url: str) -> None:
+            tools_dir = get_tools_dir()
+            tools_dir.mkdir(parents=True, exist_ok=True)
+            self_dsdt.u.head("Gathering Files")
+            print("Please wait for download iasl...")
+            staging = Path(temp)
+            filename = url.rsplit("/", 1)[-1]
+            downloaded = staging / filename
+            if not self_dsdt.fetcher.download_and_save_file(url, str(downloaded)):
+                raise OSError(f"无法下载 ACPI 工具：{url}")
+            if not filename.lower().endswith(".zip"):
+                _install_tool(downloaded, tools_dir / filename)
+                return
+            with zipfile.ZipFile(downloaded) as archive:
+                for member in archive.infolist():
+                    name = member.filename.replace("\\", "/").rsplit("/", 1)[-1]
+                    if member.is_dir() or not name.lower().startswith(("iasl", "acpidump")):
+                        continue
+                    extracted = staging / name
+                    with archive.open(member) as source, extracted.open("wb") as destination:
+                        shutil.copyfileobj(source, destination)
+                    _install_tool(extracted, tools_dir / name)
+
+        def _hook_gather_hardware_sniffer(self_g: Any) -> Optional[str]:
+            if sys.platform != "win32":
+                return None
+            tools_dir = get_tools_dir()
+            tools_dir.mkdir(parents=True, exist_ok=True)
+            self_g.utils.head("Gathering Hardware Sniffer")
+            name = "Hardware-Sniffer-CLI.exe"
+            destination = tools_dir / name
+            _reuse_core_tool(tools_dir, (name,))
+            release = self_g.github.get_latest_release("lzhoang2801", "Hardware-Sniffer") or {}
+            asset = next(
+                (item for item in release.get("assets", []) if item.get("product_name") == "Hardware-Sniffer-CLI"),
+                {},
+            )
+            product_id, url, checksum = asset.get("id"), asset.get("url"), asset.get("sha256")
+            if not all((product_id, url, checksum)):
+                raise RuntimeError("无法获取 Hardware-Sniffer-CLI.exe 的发布信息")
+            history = self_g._load_download_history()
+            if destination.is_file() and self_g.integrity_checker.get_sha256(str(destination)).lower() == checksum.lower():
+                print(f"Latest version of {name} already downloaded.")
+            else:
+                print(f"Downloading {name}...")
+                with tempfile.TemporaryDirectory(prefix=".ocs-sniffer-", dir=tools_dir) as staging:
+                    staged = Path(staging) / name
+                    if not self_g.fetcher.download_and_save_file(url, str(staged), checksum):
+                        raise RuntimeError(f"无法下载 {name}")
+                    os.replace(staged, destination)
+            history_item = history.get(name, {})
+            if (history_item.get("id"), history_item.get("url"), history_item.get("sha256")) != (
+                product_id, url, checksum
+            ):
+                self_g._save_download_history(history, name, product_id, url, checksum)
+            return str(destination)
+
+        gathering_files.gatheringFiles.move_bootloader_kexts_to_product_directory = _hook_move_product
+        gathering_files.gatheringFiles.gather_hardware_sniffer = _hook_gather_hardware_sniffer
+        dsdt.DSDT.check_iasl = _hook_check_iasl
+        dsdt.DSDT._download_and_extract = _hook_download_iasl
+
     @contextmanager
     def _capture_stdout(self):
-        old_stdout = sys.stdout
-        redirector = _StdoutRedirector(self.bridge, old_stdout)
-        sys.stdout = redirector
+        previous = getattr(self._runtime_local, "adapter", None)
+        self._runtime_local.adapter = self
         try:
-            yield
+            with _ThreadLocalStdout.capture(self.bridge):
+                yield
         finally:
-            redirector.flush()
-            sys.stdout = old_stdout
+            self._runtime_local.adapter = previous
 
     # ------------------------------------------------------------------
     # Step 1: Hardware Report & ACPI Tables
@@ -468,7 +752,8 @@ class CoreAdapter:
             if not hardware_sniffer:
                 raise RuntimeError("无法获取 Hardware-Sniffer-CLI.exe，请检查网络或在设置中开启 GitHub 镜像加速。")
 
-            report_dir = str(get_app_root() / "SysReport")
+            report_dir = str(get_data_dir() / "SysReport")
+            os.makedirs(report_dir, exist_ok=True)
             self.bridge.push_log(f"正在采集本机硬件与 ACPI 表到：{report_dir}")
             output = self.r.run({"args": [hardware_sniffer, "-e", "-o", report_dir]})
             if output[-1] != 0:
@@ -503,6 +788,10 @@ class CoreAdapter:
             if not is_valid or errors:
                 err_text = "\n".join(f"• {e}" for e in errors)
                 raise ValueError(f"硬件报告格式校验未通过：\n{err_text}")
+
+            self.last_original_config = None
+            self.last_generated_config = None
+            self.selected_audio_layout_id = None
 
             # Reset ACPI tables and try auto-loading sibling ACPI folder
             self.ac.dsdt = None
@@ -682,24 +971,64 @@ class CoreAdapter:
             hardware_report, config=config, controller_required=controller_required
         )
 
+    def validate_custom_darwin_version(self, raw_version: str) -> Tuple[bool, str, str]:
+        native = self.native_macos_version
+        if not self.hardware_report or not native:
+            return False, "", "no_report"
+
+        match = _DARWIN_VERSION_RE.fullmatch(raw_version.strip())
+        if match is None:
+            return False, "", "invalid_format"
+
+        try:
+            major, minor, patch = (int(part) if part is not None else 99 for part in match.groups())
+        except ValueError:
+            return False, "", "out_of_range"
+        if minor > 99 or patch > 99 or not self.os_data.get_macos_name_by_darwin(str(major)):
+            return False, "", "out_of_range"
+
+        target_version = f"{major}.{minor}.{patch}"
+        parse = self.u.parse_darwin_version
+        target = parse(target_version)
+        oclp = self.ocl_patched_macos_version
+        if oclp and parse(oclp[-1]) <= target <= parse(oclp[0]):
+            return True, target_version, ""
+        if parse(native[0]) <= target <= parse(native[-1]):
+            return True, target_version, ""
+        return False, "", "out_of_range"
+
     def apply_macos_version(self, target_darwin: str) -> Dict[str, Any]:
         if not self.hardware_report:
             raise RuntimeError("请先加载硬件报告。")
+        self.last_original_config = None
+        self.last_generated_config = None
         self.bridge.clear_recent()
         self.bridge.clear_notices()
         with self._capture_stdout():
             self._apply_version_internal(target_darwin)
         return self.get_state_snapshot()
 
+    def get_oclp_details(self) -> Dict[str, bool]:
+        uses_whateverxe = any(kext.name == "WhateverXe" and kext.checked for kext in self.k.kexts)
+        is_tahoe = bool(self.macos_version and self.u.parse_darwin_version(self.macos_version)[0] >= 25)
+        return {
+            "needs_oclp": bool(self.needs_oclp),
+            "uses_whateverxe": uses_whateverxe,
+            "is_tahoe": is_tahoe,
+        }
+
     def get_available_macos_versions(self) -> List[Dict[str, Any]]:
         if not self.native_macos_version:
             return []
+        native_min = int(self.native_macos_version[0].split(".", 1)[0])
+        native_max = int(self.native_macos_version[-1].split(".", 1)[0])
         oclp = self.ocl_patched_macos_version
-        oclp_min = int(oclp[-1][:2]) if oclp else 99
-        oclp_max = int(oclp[0][:2]) if oclp else 0
-        min_v = min(int(self.native_macos_version[0][:2]), oclp_min)
-        max_v = max(int(self.native_macos_version[-1][:2]), oclp_max)
-        suggested_major = int(self.suggested_macos_version[:2]) if self.suggested_macos_version else -1
+        oclp_min = int(oclp[-1].split(".", 1)[0]) if oclp else native_min
+        oclp_max = int(oclp[0].split(".", 1)[0]) if oclp else native_max
+        min_v = min(native_min, oclp_min)
+        max_v = max(native_max, oclp_max)
+        suggested_major = int(self.suggested_macos_version.split(".", 1)[0]) if self.suggested_macos_version else None
+        selected_major = int(self.macos_version.split(".", 1)[0]) if self.macos_version else None
 
         items: List[Dict[str, Any]] = []
         for darwin_major in range(max_v, min_v - 1, -1):
@@ -707,7 +1036,7 @@ class CoreAdapter:
             if not name:
                 continue
             target_darwin = f"{darwin_major}.99.99"
-            is_oclp = oclp_min <= darwin_major <= oclp_max
+            is_oclp = bool(oclp) and oclp_min <= darwin_major <= oclp_max
             items.append(
                 {
                     "darwin_major": darwin_major,
@@ -715,9 +1044,7 @@ class CoreAdapter:
                     "name": name,
                     "requires_oclp": is_oclp,
                     "is_suggested": darwin_major == suggested_major,
-                    "is_selected": bool(
-                        self.macos_version and int(self.macos_version[:2]) == darwin_major
-                    ),
+                    "is_selected": darwin_major == selected_major,
                 }
             )
         return items
@@ -848,12 +1175,97 @@ class CoreAdapter:
                 reqs.append("Disable Resizable BAR/Smart Access Memory")
         return reqs
 
+    def validate_config_with_ocvalidate(self, config_file: str) -> Dict[str, Any]:
+        names = _platform_tool_names("ocvalidate")
+        tools_dir = get_tools_dir()
+        directories = (tools_dir, get_core_dir() / "Scripts", Path(self.k.ock_files_dir) / "OpenCorePkg")
+        binary = next(
+            (directory / name for directory in directories for name in names if (directory / name).is_file()),
+            None,
+        )
+        if binary is None:
+            return {"available": False, "passed": None, "exit_code": None, "output": "", "issue_count": 0}
+        try:
+            if os.name != "nt" and not os.access(binary, os.X_OK):
+                if binary.parent == tools_dir:
+                    _make_tool_executable(binary)
+                else:
+                    tools_dir.mkdir(parents=True, exist_ok=True)
+                    target = tools_dir / binary.name
+                    _install_tool(binary, target)
+                    binary = target
+            proc = subprocess.run(
+                [str(binary.resolve()), config_file],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {
+                "available": True, "passed": None, "exit_code": None, "output": str(exc), "issue_count": 0
+            }
+        output = "\n".join(part.strip() for part in (proc.stdout, proc.stderr) if part.strip())
+        issues = re.search(r"\bfound\s+(\d+)\s+issues?\b", output, re.IGNORECASE)
+        return {
+            "available": True,
+            "passed": proc.returncode == 0,
+            "exit_code": proc.returncode,
+            "output": output,
+            "issue_count": int(issues.group(1)) if issues else 0,
+        }
+
+    @classmethod
+    def _publish_efi(cls, staged_efi: Path, target_efi: Path) -> None:
+        with cls._efi_publish_lock:
+            target = target_efi.parent.resolve() / target_efi.name
+            if target.is_symlink() or target.resolve() != target or (target.exists() and not target.is_dir()):
+                raise OSError(f"EFI 输出位置不是普通目录：{target}")
+            if not target.exists():
+                os.replace(staged_efi, target)
+                return
+
+            backup_dir = Path(tempfile.mkdtemp(prefix=".ocs-efi-backup-", dir=target.parent))
+            backup = backup_dir / target.name
+            try:
+                os.replace(target, backup)
+                try:
+                    os.replace(staged_efi, target)
+                except OSError:
+                    try:
+                        os.replace(backup, target)
+                    except OSError as exc:
+                        raise OSError(f"无法恢复上一版 EFI，备份位于：{backup}") from exc
+                    raise
+            except OSError:
+                if not backup.exists():
+                    backup_dir.rmdir()
+                raise
+            if backup_dir.resolve().parent == target.parent:
+                shutil.rmtree(backup_dir, ignore_errors=True)
+
     def build_efi(self) -> Dict[str, Any]:
+        self._check_cancelled()
         if not self.customized_hardware or not self.macos_version or not self.smbios_model:
             raise RuntimeError("请先完成硬件报告加载与系统版本选择。")
 
+        ec_index = self.kext_data.kext_index_by_name.get("ECEnabler")
+        ec_enabler = self.k.kexts[ec_index] if ec_index is not None else None
+        checked_states = [(patch, patch.checked) for patch in self.ac.patches if patch.name == "BATP"]
+        if ec_enabler is not None:
+            checked_states.append((ec_enabler, ec_enabler.checked))
+        try:
+            return self._build_efi(ec_enabler)
+        except Exception:
+            for item, checked in checked_states:
+                item.checked = checked
+            raise
+
+    def _build_efi(self, ec_enabler: Any) -> Dict[str, Any]:
         self.bridge.clear_recent()
-        with self._capture_stdout():
+        with self._capture_stdout(), ExitStack() as staging:
             # Phase A: Gather OpenCorePkg & Kexts
             self.o.gather_bootloader_kexts(self.k.kexts, self.macos_version)
 
@@ -868,29 +1280,38 @@ class CoreAdapter:
             title = "Building OpenCore EFI"
             out_dir = self.result_dir
 
+            self._check_cancelled()
             self.u.progress_bar(title, steps, 0)
-            self.u.create_folder(out_dir, remove_content=True)
+            source_efi_inner = Path(self.k.ock_files_dir) / "OpenCorePkg" / "EFI"
+            if not source_efi_inner.is_dir():
+                raise FileNotFoundError(f"缺少 EFI 模板目录：{source_efi_inner}")
+            target_efi = Path(out_dir) / "EFI"
+            source = source_efi_inner.resolve()
+            if target_efi.resolve().is_relative_to(source):
+                raise OSError("EFI 输出位置与内核缓存位置相同，请更换输出目录。")
+            os.makedirs(out_dir, exist_ok=True)
+            staged_dir = staging.enter_context(tempfile.TemporaryDirectory(prefix=".ocs-efi-", dir=out_dir))
+            staged_efi = Path(staged_dir) / "EFI"
+            shutil.copytree(source_efi_inner, staged_efi)
 
-            if not os.path.exists(self.k.ock_files_dir):
-                raise FileNotFoundError(f"缓存目录不存在：{self.k.ock_files_dir}")
-
-            source_efi_dir = os.path.join(self.k.ock_files_dir, "OpenCorePkg")
-            shutil.copytree(source_efi_dir, out_dir, dirs_exist_ok=True)
-
-            config_file = os.path.join(out_dir, "EFI", "OC", "config.plist")
+            config_file = os.path.join(staged_dir, "EFI", "OC", "config.plist")
             config_data = self.u.read_file(config_file)
             if not config_data:
                 raise FileNotFoundError(f"缺少模板配置文件：{config_file}")
             original_config_snapshot = copy.deepcopy(config_data)
 
+            self._check_cancelled()
             self.u.progress_bar(title, steps, 1)
             config_data["ACPI"]["Add"] = []
             config_data["ACPI"]["Delete"] = []
             config_data["ACPI"]["Patch"] = []
-            if self.has_loaded_dsdt():
+            has_dsdt = self.has_loaded_dsdt()
+            if has_dsdt:
                 self.ac.hardware_report = self.customized_hardware
                 self.ac.disabled_devices = self.disabled_devices
-                self.ac.acpi_directory = os.path.join(out_dir, "EFI", "OC", "ACPI")
+                previous_acpi_directory = self.ac.acpi_directory
+                staging.callback(setattr, self.ac, "acpi_directory", previous_acpi_directory)
+                self.ac.acpi_directory = os.path.join(staged_dir, "EFI", "OC", "ACPI")
                 self.ac.smbios_model = self.smbios_model
                 self.ac.lpc_bus_device = self.ac.get_lpc_name()
 
@@ -898,9 +1319,8 @@ class CoreAdapter:
                     if patch.checked:
                         if patch.name == "BATP":
                             patch.checked = getattr(self.ac, patch.function_name)()
-                            ec_idx = self.kext_data.kext_index_by_name.get("ECEnabler")
-                            if ec_idx is not None:
-                                self.k.kexts[ec_idx].checked = patch.checked
+                            if ec_enabler is not None:
+                                ec_enabler.checked = patch.checked
                             continue
 
                         acpi_load = getattr(self.ac, patch.function_name)()
@@ -914,13 +1334,15 @@ class CoreAdapter:
             config_data["ACPI"]["Patch"].extend(self.ac.dsdt_patches)
             config_data["ACPI"]["Patch"] = self.ac.apply_acpi_patches(config_data["ACPI"]["Patch"])
 
+            self._check_cancelled()
             self.u.progress_bar(title, steps, 2)
-            kexts_directory = os.path.join(out_dir, "EFI", "OC", "Kexts")
+            kexts_directory = os.path.join(staged_dir, "EFI", "OC", "Kexts")
             self.k.install_kexts_to_efi(self.macos_version, kexts_directory)
             config_data["Kernel"]["Add"] = self.k.load_kexts(
                 self.customized_hardware, self.macos_version, kexts_directory
             )
 
+            self._check_cancelled()
             self.u.progress_bar(title, steps, 3)
             self.co.genarate(
                 self.customized_hardware,
@@ -932,14 +1354,34 @@ class CoreAdapter:
                 config_data,
             )
             self.u.write_file(config_file, config_data)
+
+            self._check_cancelled()
+            self.u.progress_bar(title, steps, 4)
+            self._cleanup_unused_files(staged_dir, config_data)
+            self._check_cancelled()
+            validation = self.validate_config_with_ocvalidate(config_file)
+            if not validation["available"]:
+                self.bridge.push_log("未找到 ocvalidate，已跳过配置校验。")
+            elif validation["passed"] is None:
+                self.bridge.push_log(f"ocvalidate 未取得校验结果：{validation['output']}")
+            elif validation["passed"]:
+                self.bridge.push_log("ocvalidate 校验通过。")
+            else:
+                self.bridge.push_log(
+                    f"ocvalidate 校验失败，问题数：{validation['issue_count']}，退出码：{validation['exit_code']}。"
+                )
+
+            self._check_cancelled()
+            self._publish_efi(staged_efi, target_efi)
             self.last_original_config = original_config_snapshot
             self.last_generated_config = copy.deepcopy(config_data)
-
-            self.u.progress_bar(title, steps, 4)
-            self._cleanup_unused_files(out_dir, config_data)
+            config_file = os.path.join(out_dir, "EFI", "OC", "config.plist")
 
             self.u.progress_bar(title, steps, len(steps), done=True)
             self.bridge.push_log(f"OpenCore EFI 构建完成：{out_dir}")
+
+        if has_dsdt:
+            self.ac.acpi_directory = os.path.join(out_dir, "EFI", "OC", "ACPI")
 
         return {
             "result_dir": out_dir,
@@ -949,6 +1391,7 @@ class CoreAdapter:
             "notices": list(self.bridge.notices),
             "original_config": self.last_original_config,
             "generated_config": self.last_generated_config,
+            "validation": validation,
         }
 
     def _cleanup_unused_files(self, out_dir: str, config_data: Dict[str, Any]) -> None:
@@ -987,10 +1430,6 @@ class CoreAdapter:
             for tool_path, _ in tool_list:
                 if tool_path not in tool_loaded:
                     files_to_remove.append(os.path.join(tools_dir, tool_path))
-
-        manifest = os.path.join(out_dir, "manifest.json")
-        if os.path.exists(manifest):
-            files_to_remove.append(manifest)
 
         for fp in files_to_remove:
             try:

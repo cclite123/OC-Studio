@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import QApplication, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
     FluentIcon,
+    InfoBar,
+    InfoBarPosition,
     PlainTextEdit,
     PrimaryPushButton,
     ProgressBar,
@@ -30,6 +33,7 @@ class BuildPage(ScrollArea):
     build_requested = Signal()
     open_result_requested = Signal(str)
     open_diff_requested = Signal()
+    cancel_requested = Signal()
 
     def __init__(self, translator: Translator, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -39,6 +43,12 @@ class BuildPage(ScrollArea):
         self._last_result_dir: str = ""
         self._last_result: Optional[Dict[str, Any]] = None
         self._ready_flag: bool = False
+        self._building: bool = False
+        self._cancelling: bool = False
+        self._busy: bool = False
+        # Last raw progress args, so a language switch can re-render them in the new language
+        self._last_build_progress: Optional[Tuple[str, List[str], int, bool]] = None
+        self._last_download_progress: Optional[Tuple[int, str, float, float]] = None
         self.setObjectName("buildPage")
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -81,7 +91,13 @@ class BuildPage(ScrollArea):
         self.diff_btn = PushButton(FluentIcon.DOCUMENT, "", self.summary_card)
         self.diff_btn.clicked.connect(self.open_diff_requested.emit)
 
+        self.cancel_btn = PushButton(FluentIcon.CANCEL, "", self.summary_card)
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.hide()
+        self.cancel_btn.clicked.connect(self._on_cancel_clicked)
+
         btn_row.addWidget(self.start_btn)
+        btn_row.addWidget(self.cancel_btn)
         btn_row.addWidget(self.open_btn)
         btn_row.addWidget(self.diff_btn)
         btn_row.addStretch(1)
@@ -113,6 +129,28 @@ class BuildPage(ScrollArea):
         prog_layout.addWidget(self.download_bar)
         self.root_layout.addWidget(self.progress_card)
 
+        # ocvalidate result card
+        self.validation_card = CardWidget(self.container)
+        val_layout = QVBoxLayout(self.validation_card)
+        val_layout.setContentsMargins(20, 16, 20, 16)
+        val_layout.setSpacing(8)
+        self.validation_header = CaptionLabel("", self.validation_card)
+        self.validation_title = StrongBodyLabel("", self.validation_card)
+        self.validation_title.setWordWrap(True)
+        self.validation_hint = CaptionLabel("", self.validation_card)
+        self.validation_hint.setWordWrap(True)
+        self.validation_output = PlainTextEdit(self.validation_card)
+        self.validation_output.setReadOnly(True)
+        self.validation_output.setFixedHeight(120)
+        val_layout.addWidget(self.validation_header)
+        val_layout.addWidget(self.validation_title)
+        val_layout.addWidget(self.validation_hint)
+        val_layout.addWidget(self.validation_output)
+        self.validation_hint.hide()
+        self.validation_output.hide()
+        self.validation_card.hide()
+        self.root_layout.addWidget(self.validation_card)
+
         # Post-build checklist card
         self.checklist_card = CardWidget(self.container)
         chk_layout = QVBoxLayout(self.checklist_card)
@@ -136,13 +174,17 @@ class BuildPage(ScrollArea):
         self.log_title = StrongBodyLabel("", log_card)
         self.clear_log_btn = PushButton(FluentIcon.DELETE, "", log_card)
         self.clear_log_btn.clicked.connect(self.clear_logs)
+        self.copy_log_btn = PushButton(FluentIcon.COPY, "", log_card)
+        self.copy_log_btn.clicked.connect(self._copy_logs)
         log_header.addWidget(self.log_title)
         log_header.addStretch(1)
+        log_header.addWidget(self.copy_log_btn)
         log_header.addWidget(self.clear_log_btn)
         log_layout.addLayout(log_header)
 
         self.log_view = PlainTextEdit(log_card)
         self.log_view.setReadOnly(True)
+        self.log_view.document().setMaximumBlockCount(3000)
         self.log_view.setMinimumHeight(240)
         log_layout.addWidget(self.log_view)
         self.root_layout.addWidget(log_card)
@@ -162,10 +204,19 @@ class BuildPage(ScrollArea):
         self.checklist_title.setText(t("build.bios_title"))
         self.log_title.setText(t("build.log_title"))
         self.clear_log_btn.setText(t("build.clear_log_btn"))
+        self.copy_log_btn.setText(t("build.copy_log_btn"))
+        self.cancel_btn.setText(t("build.cancelling") if self._cancelling else t("build.cancel_btn"))
+        self.validation_header.setText(t("build.validation_title"))
 
-        if self.step_bar.value() == 0:
+        if self._last_build_progress is not None:
+            self._render_build_progress(*self._last_build_progress)
+        elif self.step_bar.value() == 0:
             self.step_label.setText(t("build.waiting"))
-        if self.download_bar.value() == 0:
+        elif self._building:
+            self.step_label.setText(t("build.building"))
+        if self._last_download_progress is not None:
+            self._render_download_progress(*self._last_download_progress)
+        else:
             self.download_label.setText(t("build.no_download"))
 
         if self._last_snapshot:
@@ -183,18 +234,75 @@ class BuildPage(ScrollArea):
     def clear_logs(self) -> None:
         self.log_view.clear()
 
+    def _copy_logs(self) -> None:
+        QApplication.clipboard().setText(self.log_view.toPlainText())
+        InfoBar.success(
+            title=self.tr_mgr.t("build.log_copied"),
+            content="",
+            orient=Qt.Orientation.Horizontal,
+            isClosable=True,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=2000,
+            parent=self.window(),
+        )
+
+    def _on_cancel_clicked(self) -> None:
+        if self._cancelling:
+            return
+        self._cancelling = True
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.setText(self.tr_mgr.t("build.cancelling"))
+        self.cancel_requested.emit()
+
     def append_log(self, line: str) -> None:
         self.log_view.appendPlainText(line)
         bar = self.log_view.verticalScrollBar()
         bar.setValue(bar.maximum())
 
-    def set_busy(self, busy: bool) -> None:
+    def _reset_progress_widgets(self) -> None:
+        t = self.tr_mgr.t
+        self._last_build_progress = None
+        self._last_download_progress = None
+        self.step_bar.setValue(0)
+        self.download_bar.setValue(0)
+        self.step_label.setText(t("build.waiting"))
+        self.download_label.setText(t("build.no_download"))
+
+    def set_busy(self, busy: bool, is_building: bool = False) -> None:
+        self._busy = busy
         self.start_btn.setEnabled((not busy) and self._ready_flag)
         if busy:
-            self.step_label.setText(
-                "正在拉取组件并构建 EFI，请耐心等待..." if self.tr_mgr.is_zh else "Downloading assets and building EFI..."
-            )
-            self.step_bar.setValue(5)
+            if is_building:
+                self._building = True
+                self._cancelling = False
+                self.cancel_btn.setText(self.tr_mgr.t("build.cancel_btn"))
+                self.cancel_btn.setEnabled(True)
+                self.cancel_btn.show()
+                self._last_build_progress = None
+                self._last_download_progress = None
+                self.step_label.setText(self.tr_mgr.t("build.building"))
+                self.step_bar.setValue(5)
+                self.download_bar.setValue(0)
+                self.download_label.setText(self.tr_mgr.t("build.no_download"))
+            return
+
+        # busy -> False: never leave a fake "building..." state behind
+        self.cancel_btn.hide()
+        self.cancel_btn.setEnabled(False)
+        self._cancelling = False
+        if self._building and self.step_bar.value() < 100:
+            self._reset_progress_widgets()
+        self._building = False
+
+    def reset_build_output(self) -> None:
+        """Drop the previous EFI result, validation and checklist (stale after report/version change)."""
+        self._last_result = None
+        self._last_result_dir = ""
+        self.open_btn.setEnabled(False)
+        self.checklist_body.setText("")
+        self.checklist_card.hide()
+        self._clear_validation()
+        self._reset_progress_widgets()
 
     def update_state(self, snapshot: Dict[str, Any], output_dir: str) -> None:
         self._last_snapshot = snapshot
@@ -209,7 +317,7 @@ class BuildPage(ScrollArea):
             return
 
         self._ready_flag = True
-        self.start_btn.setEnabled(True)
+        self.start_btn.setEnabled(not self._busy)
         zh = self.tr_mgr.is_zh
 
         mb = report.get("Motherboard", {}).get("Name", "Unknown")
@@ -247,6 +355,12 @@ class BuildPage(ScrollArea):
     def on_build_progress(
         self, title: str, steps: List[str], current_index: int, done: bool
     ) -> None:
+        self._last_build_progress = (title, list(steps), current_index, done)
+        self._render_build_progress(title, steps, current_index, done)
+
+    def _render_build_progress(
+        self, title: str, steps: List[str], current_index: int, done: bool
+    ) -> None:
         total = max(len(steps), 1)
         zh = self.tr_mgr.is_zh
         if done:
@@ -264,6 +378,12 @@ class BuildPage(ScrollArea):
                 )
 
     def on_download_progress(
+        self, percent: int, speed: str, downloaded_mb: float, total_mb: float
+    ) -> None:
+        self._last_download_progress = (percent, speed, downloaded_mb, total_mb)
+        self._render_download_progress(percent, speed, downloaded_mb, total_mb)
+
+    def _render_download_progress(
         self, percent: int, speed: str, downloaded_mb: float, total_mb: float
     ) -> None:
         zh = self.tr_mgr.is_zh
@@ -334,3 +454,58 @@ class BuildPage(ScrollArea):
 
         self.checklist_body.setText("\n".join(lines))
         self.checklist_card.show()
+        self._render_validation(result.get("validation"))
+
+    def _clear_validation(self) -> None:
+        self.validation_title.setText("")
+        self.validation_title.setTextColor(QColor(0, 0, 0), QColor(255, 255, 255))
+        self.validation_hint.setText("")
+        self.validation_hint.hide()
+        self.validation_output.clear()
+        self.validation_output.hide()
+        self.validation_card.hide()
+
+    def _render_validation(self, validation: Optional[Dict[str, Any]]) -> None:
+        if not validation:
+            self._clear_validation()
+            return
+
+        t = self.tr_mgr.t
+        output = str(validation.get("output") or "").strip()
+        exit_code = validation.get("exit_code")
+        code_text = "-" if exit_code is None else str(exit_code)
+        show_output = False
+
+        if not validation.get("available"):
+            self.validation_title.setText(t("build.validation_unavailable"))
+            self.validation_title.setTextColor(QColor("#6b7280"), QColor("#9ca3af"))
+        elif validation.get("passed") is True:
+            self.validation_title.setText(t("build.validation_passed"))
+            self.validation_title.setTextColor(QColor("#16a34a"), QColor("#4ade80"))
+        elif validation.get("passed") is False:
+            try:
+                count = int(validation.get("issue_count") or 0)
+            except (TypeError, ValueError):
+                count = 0
+            if count > 0:
+                self.validation_title.setText(t("build.validation_failed", count=count))
+            else:
+                self.validation_title.setText(t("build.validation_failed_nocount", code=code_text))
+            self.validation_title.setTextColor(QColor("#ea580c"), QColor("#fb923c"))
+            show_output = True
+        else:
+            # Tool exists but produced no verdict (timed out / failed to start / crashed)
+            self.validation_title.setText(t("build.val_inconclusive", code=code_text))
+            self.validation_title.setTextColor(QColor("#ea580c"), QColor("#fb923c"))
+            show_output = True
+
+        if show_output:
+            self.validation_hint.setText(t("build.validation_detail_hint"))
+            self.validation_output.setPlainText(output or t("build.validation_no_output"))
+            self.validation_hint.show()
+            self.validation_output.show()
+        else:
+            self.validation_hint.hide()
+            self.validation_output.clear()
+            self.validation_output.hide()
+        self.validation_card.show()

@@ -30,11 +30,41 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
+      - name: Run unit tests
+        shell: pwsh
+        run: |
+          if (Test-Path -PathType Container tests) {
+            python -m unittest discover -s tests -v
+          }
+
+      - name: Stage bundled core
+        shell: python
+        run: |
+          import json
+          import os
+          import shutil
+          import subprocess
+          from pathlib import Path
+
+          staged_core = Path(os.environ["RUNNER_TEMP"]) / "oc-studio-core"
+          shutil.copytree("core", staged_core, ignore=shutil.ignore_patterns(".git"))
+          fields = subprocess.check_output(
+              ["git", "-C", "core", "-c", "i18n.logOutputEncoding=UTF-8", "log", "-1", "--format=%H%n%ci%n%s"],
+              encoding="utf-8",
+          ).rstrip("\n").split("\n", 2)
+          metadata = dict(zip(("sha", "date", "subject"), fields, strict=True))
+          (staged_core / ".oc_studio_core_meta.json").write_text(
+              json.dumps(metadata, ensure_ascii=False) + "\n", encoding="utf-8"
+          )
+
       - name: Build Windows app
         shell: pwsh
         run: |
+          $core = Join-Path $env:RUNNER_TEMP "oc-studio-core"
           pyinstaller --noconfirm --windowed --name OC-Studio `
-            --add-data "core;core" `
+            --icon "assets/icon.ico" `
+            --add-data "assets;assets" `
+            --add-data "${core};core" `
             --collect-data qfluentwidgets `
             --collect-data certifi `
             main.py
@@ -43,7 +73,10 @@ jobs:
         shell: pwsh
         run: |
           $env:QT_QPA_PLATFORM = "offscreen"
-          $proc = Start-Process -FilePath "dist/OC-Studio/OC-Studio.exe" -ArgumentList "--smoke-test" -Wait -PassThru
+          $smoke = Join-Path $env:RUNNER_TEMP "smoke-oc-studio"
+          Copy-Item -LiteralPath "dist/OC-Studio" -Destination $smoke -Recurse
+          $exe = Join-Path $smoke "OC-Studio.exe"
+          $proc = Start-Process -FilePath $exe -WorkingDirectory $smoke -ArgumentList "--smoke-test" -WindowStyle Hidden -Wait -PassThru
           if ($proc.ExitCode -ne 0) {
             throw "Windows frozen executable smoke test failed with exit code $($proc.ExitCode)"
           }
@@ -60,7 +93,13 @@ jobs:
           path: dist/OC-Studio-Windows-x64.zip
 
   build-macos:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-latest, arch: arm64, artifact: OC-Studio-macOS-arm64 }
+          - { runner: macos-15-intel, arch: x64, artifact: OC-Studio-macOS-x64 }
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout with core submodule
         uses: actions/checkout@v4
@@ -71,16 +110,55 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          architecture: ${{ matrix.arch }}
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
+      - name: Run unit tests
+        run: |
+          if [ -d tests ]; then
+            python -m unittest discover -s tests -v
+          fi
+
+      - name: Stage bundled core
+        shell: python
+        run: |
+          import json
+          import os
+          import shutil
+          import subprocess
+          from pathlib import Path
+
+          staged_core = Path(os.environ["RUNNER_TEMP"]) / "oc-studio-core"
+          shutil.copytree("core", staged_core, ignore=shutil.ignore_patterns(".git"))
+          fields = subprocess.check_output(
+              ["git", "-C", "core", "-c", "i18n.logOutputEncoding=UTF-8", "log", "-1", "--format=%H%n%ci%n%s"],
+              encoding="utf-8",
+          ).rstrip("\n").split("\n", 2)
+          metadata = dict(zip(("sha", "date", "subject"), fields, strict=True))
+          (staged_core / ".oc_studio_core_meta.json").write_text(
+              json.dumps(metadata, ensure_ascii=False) + "\n", encoding="utf-8"
+          )
+
+      - name: Generate macOS icon
+        run: |
+          mkdir -p build/icon.iconset
+          for size in 16 32 128 256 512; do
+            sips -z "$size" "$size" assets/icon.png --out "build/icon.iconset/icon_${size}x${size}.png"
+            doubled=$((size * 2))
+            sips -z "$doubled" "$doubled" assets/icon.png --out "build/icon.iconset/icon_${size}x${size}@2x.png"
+          done
+          iconutil -c icns build/icon.iconset -o build/icon.icns
+
       - name: Build macOS app
         run: |
           pyinstaller --noconfirm --windowed --name OC-Studio \
-            --add-data "core:core" \
+            --icon "build/icon.icns" \
+            --add-data "assets:assets" \
+            --add-data "$RUNNER_TEMP/oc-studio-core:core" \
             --collect-data qfluentwidgets \
             --collect-data certifi \
             main.py
@@ -92,13 +170,13 @@ jobs:
       - name: Package macOS zip
         run: |
           cd dist
-          ditto -c -k --sequesterRsrc --keepParent "OC-Studio.app" "OC-Studio-macOS.zip"
+          ditto -c -k --sequesterRsrc --keepParent "OC-Studio.app" "${{ matrix.artifact }}.zip"
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
-          name: OC-Studio-macOS
-          path: dist/OC-Studio-macOS.zip
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.zip
 
   release:
     needs: [build-windows, build-macos]
@@ -115,6 +193,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             release-assets/OC-Studio-Windows-x64.zip
-            release-assets/OC-Studio-macOS.zip
+            release-assets/OC-Studio-macOS-arm64.zip
+            release-assets/OC-Studio-macOS-x64.zip

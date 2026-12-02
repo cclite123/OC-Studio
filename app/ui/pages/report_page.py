@@ -37,15 +37,24 @@ class DropReportCard(CardWidget):
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
+        self._busy = False
         self.setAcceptDrops(True)
 
+    def set_busy(self, busy: bool) -> None:
+        """Refuse new drops while a workflow task is running."""
+        self._busy = busy
+        self.setAcceptDrops(not busy)
+
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if event.mimeData().hasUrls():
+        if not self._busy and event.mimeData().hasUrls():
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dropEvent(self, event: QDropEvent) -> None:
+        if self._busy:
+            event.ignore()
+            return
         urls = event.mimeData().urls()
         if urls:
             local = urls[0].toLocalFile()
@@ -66,6 +75,7 @@ class ReportPage(ScrollArea):
         self.tr_mgr = translator
         self._last_snapshot: Optional[Dict[str, Any]] = None
         self._last_os_name_fn: Any = None
+        self._busy = False
         self.setObjectName("reportPage")
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -87,7 +97,7 @@ class ReportPage(ScrollArea):
 
         # Action & Drop Card
         self.action_card = DropReportCard(self.container)
-        self.action_card.path_dropped.connect(self.import_requested.emit)
+        self.action_card.path_dropped.connect(self._on_path_dropped)
         action_layout = QVBoxLayout(self.action_card)
         action_layout.setContentsMargins(20, 18, 20, 18)
         action_layout.setSpacing(12)
@@ -183,6 +193,11 @@ class ReportPage(ScrollArea):
                 except RuntimeError:
                     pass
 
+    def _on_path_dropped(self, path: str) -> None:
+        if self._busy:
+            return
+        self.import_requested.emit(path)
+
     def _browse_report(self) -> None:
         title = "选择 Hardware Sniffer 导出的 Report.json" if self.tr_mgr.is_zh else "Select Report.json"
         file_path, _ = QFileDialog.getOpenFileName(
@@ -198,9 +213,13 @@ class ReportPage(ScrollArea):
             self.acpi_requested.emit(folder)
 
     def set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        has_report = bool(self._last_snapshot and self._last_snapshot.get("hardware_report"))
+        self.action_card.set_busy(busy)
         self.export_btn.setEnabled((not busy) and os.name == "nt")
         self.import_btn.setEnabled(not busy)
-        self.acpi_btn.setEnabled((not busy) and self.next_btn.isEnabled())
+        self.acpi_btn.setEnabled((not busy) and has_report)
+        self.next_btn.setEnabled((not busy) and has_report)
 
     def _clear_cards(self) -> None:
         self.empty_label = None
@@ -259,8 +278,9 @@ class ReportPage(ScrollArea):
             self.acpi_status_label.setToolTip("")
             self.acpi_status_label.setStyleSheet("color: #dc2626; font-weight: 600;")
 
-        self.acpi_btn.setEnabled(True)
-        self.next_btn.setEnabled(True)
+        # Never re-enable actions while a workflow task is running (e.g. language switch mid-build)
+        self.acpi_btn.setEnabled(not self._busy)
+        self.next_btn.setEnabled(not self._busy)
 
         notices = snapshot.get("notices") or []
         if notices:

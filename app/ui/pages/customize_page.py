@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QHBoxLayout,
@@ -58,6 +58,11 @@ class CustomizePage(QWidget):
         self._audio_btn_group = QButtonGroup(self)
         self._show_all_smbios = False
         self._is_rebuilding = False
+        self._busy: bool = False
+        # Language switched while busy: list rebuild deferred until the task finishes
+        self._pending_refresh: bool = False
+        self._has_data = False
+        self._audio_available = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 24, 28, 24)
@@ -176,7 +181,11 @@ class CustomizePage(QWidget):
                 item.setText(label)
 
         if self._last_adapter is not None:
-            self.update_state(self._last_adapter)
+            if self._busy:
+                # A background task owns the adapter right now; rebuild once it is idle again
+                self._pending_refresh = True
+            else:
+                self.update_state(self._last_adapter)
         else:
             self.smbios_info_label.setText(t("custom.smbios_current", model="-"))
             self.audio_info_label.setText(t("custom.audio_none"))
@@ -215,13 +224,39 @@ class CustomizePage(QWidget):
             if w is not None:
                 w.deleteLater()
 
+    def set_busy(self, busy: bool) -> None:
+        """Lock interactive controls while a background task (e.g. EFI build) is running."""
+        self._busy = busy
+        self.next_btn.setEnabled(self._has_data and not busy)
+        self.show_all_cb.setEnabled(not busy)
+        self.restore_smbios_btn.setEnabled(not busy)
+        self.restore_audio_btn.setEnabled(self._audio_available and not busy)
+        self.stack.setEnabled(not busy)
+        if not busy and self._pending_refresh:
+            self._pending_refresh = False
+            if self._last_adapter is not None:
+                self.update_state(self._last_adapter)
+
+    def _scroll_areas(self) -> List[ScrollArea]:
+        return [self.acpi_scroll, self.kext_scroll, self.smbios_scroll, self.audio_scroll]
+
+    def _restore_scroll_positions(self, positions: List[int]) -> None:
+        for area, value in zip(self._scroll_areas(), positions):
+            inner = area.widget()
+            if inner is not None and inner.layout() is not None:
+                inner.layout().activate()
+            area.verticalScrollBar().setValue(value)
+
     def update_state(self, adapter: Any) -> None:
         self._last_adapter = adapter
         if not adapter.hardware_report or not adapter.macos_version:
+            self._has_data = False
             self.next_btn.setEnabled(False)
             return
 
-        self.next_btn.setEnabled(True)
+        self._has_data = True
+        self.next_btn.setEnabled(not self._busy)
+        positions = [area.verticalScrollBar().value() for area in self._scroll_areas()]
         self._is_rebuilding = True
         try:
             self._render_acpi(adapter)
@@ -231,6 +266,12 @@ class CustomizePage(QWidget):
         finally:
             self._is_rebuilding = False
         self._apply_filter(self.search_edit.text())
+        # Restore after the event loop has re-laid out the rebuilt lists so rows don't jump to top
+        # Bind the deferred call to self so it is dropped automatically if the page is destroyed
+        def _restore_scroll() -> None:
+            self._restore_scroll_positions(positions)
+
+        QTimer.singleShot(0, self, _restore_scroll)
 
     def _render_acpi(self, adapter: Any) -> None:
         self._clear_layout(self.acpi_list_layout)
@@ -282,10 +323,12 @@ class CustomizePage(QWidget):
         }
 
         last_cat = None
+        cat_text = ""
         for idx, kext in enumerate(adapter.k.kexts):
             if kext.category != last_cat:
                 last_cat = kext.category
-                cat_lbl = StrongBodyLabel(last_cat or ("其他" if zh else "Other"), parent)
+                cat_text = self.tr_mgr.kext_category(last_cat) if last_cat else ("其他" if zh else "Other")
+                cat_lbl = StrongBodyLabel(cat_text, parent)
                 cat_lbl.setContentsMargins(4, 8, 0, 2)
                 self.kext_list_layout.addWidget(cat_lbl)
 
@@ -307,7 +350,8 @@ class CustomizePage(QWidget):
                 )
             )
 
-            desc_lbl = CaptionLabel(kext.description, card)
+            desc_text = self.tr_mgr.kext_desc(kext.name, kext.description)
+            desc_lbl = CaptionLabel(desc_text, card)
             desc_lbl.setWordWrap(True)
 
             tag_text, tag_color = status_labels.get(status, (status, "#888888"))
@@ -318,7 +362,11 @@ class CustomizePage(QWidget):
             h.addWidget(desc_lbl, 1)
             h.addWidget(tag_lbl)
             self.kext_list_layout.addWidget(card)
-            self._kext_rows.append((f"{kext.name} {kext.description} {kext.category}".lower(), card, cb))
+            # Search both the localized and the upstream text so "显卡"/"蓝牙" and "GPU" all match
+            search_key = " ".join(
+                (kext.name, desc_text, kext.description or "", kext.category or "", cat_text)
+            )
+            self._kext_rows.append((search_key.lower(), card, cb))
 
         self.kext_list_layout.addStretch(1)
 
@@ -382,13 +430,15 @@ class CustomizePage(QWidget):
 
         info = adapter.get_audio_codec_info()
         if not info:
+            self._audio_available = False
             self.audio_info_label.setText(t("custom.audio_none"))
             self.restore_audio_btn.setEnabled(False)
             self.audio_list_layout.addWidget(BodyLabel(t("custom.audio_none_tip"), parent))
             self.audio_list_layout.addStretch(1)
             return
 
-        self.restore_audio_btn.setEnabled(True)
+        self._audio_available = True
+        self.restore_audio_btn.setEnabled(not self._busy)
         self.audio_info_label.setText(
             t("custom.audio_header", name=info["codec_name"], cid=info["codec_id"], lid=info["selected_id"])
         )
