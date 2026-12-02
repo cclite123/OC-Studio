@@ -655,6 +655,8 @@ class ObservedMainWindow(main_window.MainWindow):
 
 class MainWindowTests(QtTestCase):
     def setUp(self):
+        if sys.platform == "darwin" and os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            self.skipTest("qframelesswindow Cocoa NSWindow hooks require a WindowServer on macOS")
         self.enterContext(patch.object(AppSettings, "load", return_value=AppSettings(auto_check_core=False)))
         self.enterContext(patch.object(main_window, "CoreAdapter", autospec=True))
         self.enterContext(patch.object(main_window, "apply_theme"))

@@ -34,6 +34,7 @@ jobs:
         shell: pwsh
         run: |
           if (Test-Path -PathType Container tests) {
+            $env:QT_QPA_PLATFORM = "offscreen"
             python -m unittest discover -s tests -v
           }
 
@@ -120,7 +121,7 @@ jobs:
       - name: Run unit tests
         run: |
           if [ -d tests ]; then
-            python -m unittest discover -s tests -v
+            QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -v
           fi
 
       - name: Stage bundled core
