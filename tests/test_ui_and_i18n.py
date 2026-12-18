@@ -214,6 +214,46 @@ class ConfigDiffTests(QtTestCase):
         self.assertEqual(viewer.tree.topLevelItemCount(), 2)
         self.assertEqual(viewer.tree.topLevelItem(0).childCount(), 4)
 
+    def test_array_type_changes_and_one_sided_arrays_expand_both_sides(self):
+        viewer = self.own(config_diff.ConfigDiffViewer(Translator("en_US")))
+        old = [1, {"old": 2}, [[3]], {"before": 4}]
+        new = [{"new": 1}, 2, {"after": 3}, [[4]], [[5]]]
+        viewer.load_configs({"Items": old}, {"Items": new})
+        items = viewer.tree.topLevelItem(0)
+        self.assertEqual(items.childCount(), 5)
+        self.assertEqual(viewer._stats["modified"], 4)
+        self.assertEqual(items.child(0).child(0).raw_new, 1)
+        self.assertEqual(items.child(1).child(0).raw_old, 2)
+        self.assertEqual(items.child(2).child(0).child(0).raw_old, 3)
+        self.assertEqual(items.child(2).child(1).raw_new, 3)
+        self.assertEqual(items.child(3).child(1).child(0).raw_new, 4)
+        self.assertEqual(items.child(4).child(0).child(0).raw_new, 5)
+
+    def test_search_coalesces_edits_and_restores_repainting(self):
+        viewer = self.own(config_diff.ConfigDiffViewer())
+        viewer.load_configs({}, {"A": 1, "B": 2})
+        with patch.object(viewer, "_apply_search", wraps=viewer._apply_search) as search:
+            viewer.search_edit.setText("A")
+            viewer.search_edit.setText("B")
+            search.assert_not_called()
+            self.wait_until(lambda: search.called)
+            search.assert_called_once_with("B")
+        self.assertTrue(viewer.tree.topLevelItem(0).isHidden())
+        self.assertFalse(viewer.tree.topLevelItem(1).isHidden())
+        self.assertTrue(viewer.tree.updatesEnabled())
+
+    def test_menu_lives_until_hidden_then_releases_actions(self):
+        viewer = self.own(config_diff.ConfigDiffViewer())
+        viewer.load_configs({}, {"A": 1})
+        with patch.object(viewer.tree, "itemAt", return_value=viewer.tree.topLevelItem(0)):
+            viewer._show_context_menu(QPoint())
+        menu = viewer.findChild(config_diff.RoundMenu)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertTrue(menu.isVisible())
+        menu.hide()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertFalse(isValid(menu))
+
     def test_context_menu_copies_full_text_and_data_hex_instead_of_display_preview(self):
         viewer = self.own(config_diff.ConfigDiffViewer(Translator("en_US")))
         long_text = "boot-args " * 20 + "last-flag"
@@ -421,6 +461,28 @@ class PageTests(QtTestCase):
         self.assertEqual(page.validation_title.text(), "")
         self.assertEqual(page.validation_output.toPlainText(), "")
         self.assertEqual((page.step_bar.value(), page.download_bar.value()), (0, 0))
+
+    def test_audio_controls_follow_applealc_and_preserve_rows_on_restore(self):
+        page = self.own(CustomizePage(Translator("en_US")))
+        info = {
+            "codec_name": "Audio", "codec_id": "ID", "enabled": False, "selected_id": 1,
+            "layouts": [{"id": i, "selected": i == 1, "recommended": False, "comment": ""} for i in (1, 2)],
+        }
+        adapter = SimpleNamespace(get_audio_codec_info=lambda: info)
+        page._render_audio_layouts(adapter)
+        page.set_busy(True)
+        page.set_busy(False)
+        self.assertFalse(page.restore_audio_btn.isEnabled())
+        self.assertFalse(page._audio_btn_group.button(1).isEnabled())
+        self.assertIn("AppleALC", page.audio_tip_label.text())
+        info["enabled"] = True
+        page._render_audio_layouts(adapter)
+        button = page._audio_btn_group.button(2)
+        self.assertTrue(button.isEnabled())
+        selected = QSignalSpy(page.audio_layout_selected)
+        page.update_audio_selection(dict(info, selected_id=2))
+        self.assertTrue(button.isChecked())
+        self.assertEqual(selected.count(), 0)
 
     def test_destroyed_customize_page_drops_deferred_scroll_restore(self):
         page = self.own(CustomizePage(Translator("en_US")))
@@ -664,6 +726,54 @@ class MainWindowTests(QtTestCase):
             "bundled", "", "", False, source="bundled",
         )))
         self.window = self.own(ObservedMainWindow())
+
+    def test_failed_validation_never_shows_success_and_keeps_diagnostic_path(self):
+        window = self.window
+        window.adapter.needs_oclp = False
+        window.adapter.has_loaded_dsdt.return_value = True
+        window.adapter.get_state_snapshot.return_value = {}
+        with (
+            patch.object(window, "_run_bg") as run,
+            patch.object(window.customize_page, "update_state"),
+            patch.object(window, "_toast") as toast,
+        ):
+            window._on_start_build()
+            run.call_args.kwargs["on_ok"]({
+                "result_dir": "diagnostics", "validation": {"available": True, "passed": False, "exit_code": 1},
+            })
+        self.assertEqual(toast.call_args.args[2], "error")
+        self.assertIn("diagnostics", window.build_page.step_label.text())
+        self.assertNotIn("✓", window.build_page.step_label.text())
+        self.assertTrue(window.build_page.checklist_card.isHidden())
+
+    def test_layout_selection_does_not_rebuild_other_lists(self):
+        window = self.window
+        window.adapter.get_state_snapshot.return_value = {"audio_codec": {"selected_id": 7}}
+        with (
+            patch.object(window.customize_page, "update_state") as rebuild,
+            patch.object(window.customize_page, "update_audio_selection") as audio,
+            patch.object(window.macos_page, "update_state") as versions,
+            patch.object(window.build_page, "update_state") as summary,
+            patch.object(window, "_toast") as toast,
+        ):
+            window.adapter.set_audio_layout_id.return_value = False
+            window._on_audio_layout_selected(7)
+            toast.assert_not_called()
+            window.adapter.set_audio_layout_id.return_value = True
+            window._on_audio_layout_selected(7)
+            audio.assert_called_once_with({"selected_id": 7})
+            summary.assert_called_once()
+            rebuild.assert_not_called()
+            versions.assert_not_called()
+            self.assertNotIn("alcid=", toast.call_args.args[1])
+
+    def test_diff_dialog_is_released_after_close(self):
+        self.window.adapter.last_original_config = {}
+        self.window.adapter.last_generated_config = {}
+        with patch.object(config_diff.ConfigDiffDialog, "exec", return_value=0):
+            self.window._on_open_diff_viewer()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertIsNone(self.window.findChild(config_diff.ConfigDiffDialog))
 
     def test_invalid_darwin_version_warns_without_starting_background_work(self):
         adapter = self.window.adapter

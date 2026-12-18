@@ -1,4 +1,5 @@
 import io
+import os
 import plistlib
 import queue
 import subprocess
@@ -58,7 +59,7 @@ class CoreAdapterTests(unittest.TestCase):
             ("gathering_files", "gatheringFiles", self.collector),
             ("hardware_customizer", "HardwareCustomizer", object()),
             ("kext_maestro", "KextMaestro", self.kexts),
-            ("report_validator", "ReportValidator", object()),
+            ("report_validator", "ReportValidator", SimpleNamespace(u=SimpleNamespace())),
             ("run", "Run", object()),
             ("smbios", "SMBIOS", self.smbios),
             ("utils", "Utils", self.utils),
@@ -171,6 +172,112 @@ class CoreAdapterTests(unittest.TestCase):
         self.assertEqual([row["darwin_version"] for row in rows if row["is_selected"]], ["23.99.99"])
         self.assertEqual([row["darwin_major"] for row in rows if row["is_suggested"]], [24])
 
+    def prepare_reports(self):
+        adapter = self.adapter
+        adapter.os_data = os_data
+        adapter.ac.acpi = SimpleNamespace(acpi_tables={}, get_dsdt=lambda: adapter.ac.acpi.acpi_tables.get("DSDT"))
+        adapter.ac.select_acpi_patches = Mock()
+        adapter.v.validate_report = lambda path: (True, [], [path], adapter.v.u.read_file(path))
+        adapter.c = SimpleNamespace(check_compatibility=lambda data: (data, None, None, "24.0.0"))
+        adapter.h = SimpleNamespace(hardware_customization=lambda data, version: (data, {}, False))
+        adapter.s.select_smbios_model = Mock(return_value="MacPro7,1")
+        adapter.s.smbios_specific_options = Mock()
+        adapter.k.select_required_kexts = Mock(return_value=False)
+
+        def read_tables(path):
+            if Path(path).name == "ACPI":
+                adapter.ac.acpi.acpi_tables = {"DSDT": {"raw": b"machine A"}}
+                adapter.ac.dsdt_patches = [{"Comment": "A only"}]
+
+        adapter.ac.read_acpi_tables = read_tables
+        first, second = self.root / "A", self.root / "B"
+        (first / "ACPI").mkdir(parents=True)
+        second.mkdir()
+        (first / "Report.json").write_text('{"CPU":"中文设备"}', encoding="utf-8-sig")
+        (second / "Report.json").write_text('{"CPU":"机器B"}', encoding="utf-8")
+        return str(first), str(second)
+
+    def test_report_switch_reads_utf8_and_discards_old_prepatches(self):
+        first, second = self.prepare_reports()
+        a = self.adapter.load_hardware_report(first)
+        self.assertEqual(a["hardware_report"]["CPU"], "中文设备")
+        self.assertTrue(a["acpi_loaded"])
+        self.assertTrue(self.adapter.ac.dsdt_patches)
+        b = self.adapter.load_hardware_report(second)
+        self.assertEqual(b["hardware_report"]["CPU"], "机器B")
+        self.assertFalse(b["acpi_loaded"])
+        self.assertIsNone(b["acpi_dir"])
+        self.assertEqual(self.adapter.ac.dsdt_patches, [])
+
+    def test_manual_acpi_noop_preserves_previous_tables_without_claiming_success(self):
+        first, second = self.prepare_reports()
+        before = self.adapter.load_hardware_report(first)
+        self.assertFalse(self.adapter.load_acpi_tables(second))
+        self.assertEqual(self.adapter.get_state_snapshot(), before)
+        self.assertEqual(self.adapter.ac.dsdt_patches, [{"Comment": "A only"}])
+
+    def test_failed_report_rolls_back_compatibility_and_mutable_recommendations(self):
+        first, second = self.prepare_reports()
+        adapter = self.adapter
+        adapter.load_hardware_report(first)
+        adapter.last_generated_config = {"previous": True}
+        adapter.bridge.notices.append("machine A")
+        before = adapter.get_state_snapshot()
+
+        def fail(*args):
+            adapter.ac.patches[0].checked = False
+            adapter.k.kexts[0].checked = False
+            raise RuntimeError("interrupted")
+
+        for obj, method in ((adapter.c, "check_compatibility"), (adapter.s, "smbios_specific_options")):
+            with self.subTest(method=method), patch.object(obj, method, side_effect=fail):
+                with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                    adapter.load_hardware_report(second)
+                self.assertEqual(adapter.get_state_snapshot(), before)
+                self.assertEqual(adapter.last_generated_config, {"previous": True})
+                self.assertEqual(adapter.ac.dsdt_patches, [{"Comment": "A only"}])
+
+    def test_native_input_paths_preserve_unc_or_literal_backslashes(self):
+        path = r"\\server\share\报告\Report.json" if os.name == "nt" else r"/tmp/a\b/Report.json"
+        self.assertEqual(core_adapter._input_path(f'"{path}"'), path)
+
+    def test_applealc_disabled_blocks_layout_and_injection(self):
+        adapter = self.adapter
+        adapter.kext_data.kext_index_by_name["AppleALC"] = 0
+        adapter.codec_layouts.data = {"codec": [SimpleNamespace(id=2, comment="test")]}
+        adapter.u.contains_any = Mock(return_value=False)
+        adapter.customized_hardware = {"Sound": {"speaker": {"Device ID": "codec"}}}
+        adapter.ac.acpi = SimpleNamespace(acpi_tables={})
+        self.assertTrue(adapter.set_audio_layout_id(2))
+        self.assertEqual(adapter.get_state_snapshot()["audio_layout_id"], 2)
+        self.ec_enabler.checked = False
+        self.assertFalse(adapter.set_audio_layout_id(3))
+        self.assertFalse(adapter.get_audio_codec_info()["enabled"])
+        self.assertIsNone(adapter.get_state_snapshot()["audio_layout_id"])
+        self.assertEqual(adapter._patched_select_audio_codec_layout(adapter.customized_hardware), (None, None))
+
+    def test_build_ignores_prepatches_without_dsdt(self):
+        self.prepare_build()
+        self.adapter.has_loaded_dsdt.return_value = False
+        self.acpi.dsdt_patches = [{"Comment": "stale"}]
+        self.assertEqual(self.adapter.build_efi()["generated_config"]["ACPI"]["Patch"], [])
+
+    def test_failed_validation_retains_diagnostics_and_does_not_publish(self):
+        self.prepare_build()
+        self.make_validation_tool()
+        with patch.object(core_adapter.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "Invalid")):
+            result = self.adapter.build_efi()
+        self.assertFalse(result["published"])
+        self.assertEqual(self.old_efi.read_bytes(), b"previous EFI")
+        diagnostics = Path(result["result_dir"])
+        self.assertNotEqual(diagnostics, self.output)
+        config = diagnostics / "EFI" / "OC" / "config.plist"
+        self.assertEqual(Path(result["config_file"]), config)
+        self.assertEqual(self.read_plist(config), self.adapter.last_generated_config)
+        self.assertEqual(self.adapter.last_original_config["TestRevision"], "template")
+        self.assertTrue(self.batp.checked and self.ec_enabler.checked)
+        self.assertEqual(self.acpi.acpi_directory, "original-acpi")
+
     def test_build_replaces_only_efi_in_custom_output_directory(self):
         self.prepare_build()
 
@@ -261,6 +368,7 @@ class CoreAdapterTests(unittest.TestCase):
                     result = self.adapter.validate_config_with_ocvalidate("config.plist")
                 run.assert_called_once()
                 self.assertEqual(result, {"available": True, "passed": None, "exit_code": None,
+                                          "timed_out": isinstance(failure, subprocess.TimeoutExpired),
                                           "output": str(failure), "issue_count": 0})
 
     def test_missing_ocvalidate_is_unavailable_and_never_started(self):

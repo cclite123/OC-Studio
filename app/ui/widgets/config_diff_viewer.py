@@ -5,9 +5,10 @@ from __future__ import annotations
 import binascii
 import os
 import plistlib
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtCore import QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QApplication,
@@ -127,6 +128,13 @@ class _DiffItem(QTreeWidgetItem):
         self.has_new = has_new
 
 
+class _DiffMenu(RoundMenu):
+    # RoundMenu.exec() returns immediately, before the user selects an action.
+    def hideEvent(self, event: Any) -> None:
+        super().hideEvent(event)
+        self.deleteLater()
+
+
 class ConfigDiffViewer(QWidget):
     """Interactive tree diff viewer comparing two plist dictionaries.
 
@@ -179,7 +187,11 @@ class ConfigDiffViewer(QWidget):
 
         self.search_edit = SearchLineEdit(self)
         self.search_edit.setFixedWidth(280)
-        self.search_edit.textChanged.connect(self._apply_search)
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(180)
+        self._search_timer.timeout.connect(lambda: self._apply_search(self.search_edit.text()))
+        self.search_edit.textChanged.connect(lambda: self._search_timer.start())
 
         self.expand_btn = PushButton(FluentIcon.DOWN, "", self)
         self.expand_btn.clicked.connect(lambda: self.tree.expandAll())
@@ -346,7 +358,21 @@ class ConfigDiffViewer(QWidget):
     # ------------------------------------------------------------------
     # Tree building
     # ------------------------------------------------------------------
+    @contextmanager
+    def _batch_update(self):
+        enabled = self.tree.updatesEnabled()
+        self.tree.setUpdatesEnabled(False)
+        try:
+            yield
+        finally:
+            self.tree.setUpdatesEnabled(enabled)
+
     def _rebuild_tree(self, *_args: Any) -> None:
+        self._search_timer.stop()
+        with self._batch_update():
+            self._build_rows()
+
+    def _build_rows(self) -> None:
         t = self.tr_mgr.t
         self.tree.clear()
         self._stats = {"added": 0, "modified": 0, "removed": 0}
@@ -356,7 +382,7 @@ class ConfigDiffViewer(QWidget):
             self.stats_label.setText(t("diff.empty"))
             return
 
-        self._populate_dict(
+        self._populate(
             self.tree.invisibleRootItem(), self._original, self._generated, only_changed, []
         )
 
@@ -411,87 +437,22 @@ class ConfigDiffViewer(QWidget):
         self._style_item(item, change)
         return item
 
-    def _populate_dict(
+    def _populate(
         self,
         parent: QTreeWidgetItem,
-        orig: Dict[str, Any],
-        gen: Dict[str, Any],
-        only_changed: bool,
-        path: List[str],
-    ) -> bool:
-        """Populate dict keys and return whether any descendant changed."""
-        any_changed = False
-        all_keys = sorted(set(orig.keys()) | set(gen.keys()), key=str)
-
-        for key in all_keys:
-            in_o = key in orig
-            in_g = key in gen
-            val_o = orig.get(key)
-            val_g = gen.get(key)
-
-            if self._mode == "single":
-                change = "unchanged"
-            elif in_o and in_g:
-                change = "unchanged" if _values_equal(val_o, val_g) else "modified"
-            elif in_g:
-                change = "added"
-            else:
-                change = "removed"
-
-            if only_changed and change == "unchanged":
-                continue
-
-            if change != "unchanged":
-                any_changed = True
-
-            is_nested_dict = isinstance(val_o, dict) and isinstance(val_g, dict)
-            is_nested_list = isinstance(val_o, list) and isinstance(val_g, list)
-            is_single_container = (
-                (in_g and not in_o and isinstance(val_g, (dict, list)))
-                or (in_o and not in_g and isinstance(val_o, (dict, list)))
-            )
-
-            eff_val = val_g if in_g else val_o
-            child_path = path + [str(key)]
-            item = self._make_item(str(key), child_path, change, val_o, val_g, in_o, in_g)
-
-            if is_nested_dict:
-                self._populate_dict(item, val_o, val_g, only_changed, child_path)
-            elif is_nested_list:
-                self._populate_list(item, val_o, val_g, only_changed, child_path)
-            elif is_single_container:
-                if change in self._stats:
-                    self._stats[change] += 1
-                if isinstance(eff_val, dict):
-                    self._populate_dict(
-                        item, val_o if in_o else {}, val_g if in_g else {}, False, child_path
-                    )
-                elif isinstance(eff_val, list):
-                    self._populate_list(
-                        item, val_o if in_o else [], val_g if in_g else [], False, child_path
-                    )
-            else:
-                if change in self._stats:
-                    self._stats[change] += 1
-
-            parent.addChild(item)
-
-        return any_changed
-
-    def _populate_list(
-        self,
-        parent: QTreeWidgetItem,
-        orig: List[Any],
-        gen: List[Any],
+        orig: dict | list,
+        gen: dict | list,
         only_changed: bool,
         path: List[str],
     ) -> None:
-        max_len = max(len(orig), len(gen))
-        for i in range(max_len):
-            in_o = i < len(orig)
-            in_g = i < len(gen)
-            val_o = orig[i] if in_o else None
-            val_g = gen[i] if in_g else None
+        array = isinstance(orig, list)
+        all_keys = range(max(len(orig), len(gen))) if array else sorted(set(orig) | set(gen), key=str)
+
+        for key in all_keys:
+            in_o = key < len(orig) if array else key in orig
+            in_g = key < len(gen) if array else key in gen
+            val_o = orig[key] if in_o else None
+            val_g = gen[key] if in_g else None
 
             if self._mode == "single":
                 change = "unchanged"
@@ -506,29 +467,26 @@ class ConfigDiffViewer(QWidget):
                 continue
 
             eff_val = val_g if in_g else val_o
-            index_label = f"[{i}]"
+            index_label = f"[{key}]" if array else str(key)
             label = index_label
-            if isinstance(eff_val, dict):
+            if array and isinstance(eff_val, dict):
                 hint = eff_val.get("BundlePath") or eff_val.get("Path") or eff_val.get("Comment")
                 if hint:
-                    label = f"[{i}] {hint}"
+                    label = f"{index_label} {hint}"
 
             child_path = path + [index_label]
             item = self._make_item(label, child_path, change, val_o, val_g, in_o, in_g)
 
-            if isinstance(val_o, dict) and isinstance(val_g, dict):
-                self._populate_dict(item, val_o, val_g, only_changed, child_path)
-            elif isinstance(eff_val, dict):
-                if change in self._stats:
-                    self._stats[change] += 1
-                self._populate_dict(
-                    item, val_o if in_o else {}, val_g if in_g else {}, False, child_path
-                )
-            elif isinstance(val_o, list) and isinstance(val_g, list):
-                self._populate_list(item, val_o, val_g, only_changed, child_path)
+            if isinstance(val_o, (dict, list)) and type(val_o) is type(val_g):
+                self._populate(item, val_o, val_g, only_changed, child_path)
             else:
                 if change in self._stats:
                     self._stats[change] += 1
+                # On type changes each container has its own added/removed descendants.
+                if isinstance(val_o, (dict, list)):
+                    self._populate(item, val_o, type(val_o)(), False, child_path)
+                if isinstance(val_g, (dict, list)):
+                    self._populate(item, type(val_g)(), val_g, False, child_path)
 
             parent.addChild(item)
 
@@ -549,9 +507,10 @@ class ConfigDiffViewer(QWidget):
                 item.setExpanded(True)
             return visible
 
-        root = self.tree.invisibleRootItem()
-        for i in range(root.childCount()):
-            _filter_node(root.child(i))
+        with self._batch_update():
+            root = self.tree.invisibleRootItem()
+            for i in range(root.childCount()):
+                _filter_node(root.child(i))
 
     # ------------------------------------------------------------------
     # Context menu
@@ -561,7 +520,7 @@ class ConfigDiffViewer(QWidget):
         if not isinstance(item, _DiffItem):
             return
         t = self.tr_mgr.t
-        menu = RoundMenu(parent=self)
+        menu = _DiffMenu(parent=self)
 
         key_name = item.key_path[-1] if item.key_path else item.text(COL_KEY)
         copy_key = Action(FluentIcon.COPY, t("diff.menu_copy_key"), menu)
@@ -595,7 +554,7 @@ class ConfigDiffViewer(QWidget):
             menu.addAction(expand)
             menu.addAction(collapse)
 
-        menu.exec(self.tree.viewport().mapToGlobal(pos))
+        RoundMenu.exec(menu, self.tree.viewport().mapToGlobal(pos))
 
     def _set_branch_expanded(self, item: QTreeWidgetItem, expanded: bool) -> None:
         item.setExpanded(expanded)

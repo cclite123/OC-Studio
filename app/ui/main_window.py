@@ -598,7 +598,9 @@ class MainWindow(FluentWindow):
         if not ok:
             self._toast("无法切换驱动" if self.tr_mgr.is_zh else "Cannot Toggle Kext", msg, "warning")
         self.customize_page.update_state(self.adapter)
-        self.build_page.update_state(self.adapter.get_state_snapshot(), self.adapter.result_dir)
+        snap = self.adapter.get_state_snapshot()
+        self.macos_page.update_hardware_summary(snap)
+        self.build_page.update_state(snap, self.adapter.result_dir)
 
     def _on_smbios_selected(self, model_name: str) -> None:
         self.adapter.set_smbios_model(model_name)
@@ -622,14 +624,15 @@ class MainWindow(FluentWindow):
             )
 
     def _on_audio_layout_selected(self, layout_id: int) -> None:
-        self.adapter.set_audio_layout_id(layout_id)
-        self.customize_page.update_state(self.adapter)
+        if not self.adapter.set_audio_layout_id(layout_id):
+            return
         snap = self.adapter.get_state_snapshot()
-        self.macos_page.update_state(self.adapter.get_available_macos_versions(), snap)
+        self.customize_page.update_audio_selection(snap["audio_codec"])
+        self.macos_page.update_hardware_summary(snap)
         self.build_page.update_state(snap, self.adapter.result_dir)
         self._toast(
             "声卡 Layout ID 已更新" if self.tr_mgr.is_zh else "Audio Layout ID Updated",
-            f"alcid={layout_id}",
+            f"Layout ID {layout_id}",
             "success",
         )
 
@@ -645,7 +648,10 @@ class MainWindow(FluentWindow):
             self,
             translator=self.tr_mgr,
         )
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _on_start_build(self) -> None:
         if not self._ensure_workflow_idle():
@@ -702,6 +708,18 @@ class MainWindow(FluentWindow):
         def _ok(res: Dict[str, Any]) -> None:
             _sync_pages_after_build()
             self.build_page.show_build_result(res)
+            validation = res.get("validation") or {}
+            if validation.get("passed") is not True:
+                failed = validation.get("passed") is False
+                title = self.build_page.validation_title.text()
+                if failed:
+                    title = "ocvalidate 校验失败，未覆盖原 EFI" if zh else "ocvalidate failed. Original EFI unchanged."
+                self._toast(
+                    title,
+                    str(res.get("result_dir")),
+                    "error" if failed else "warning",
+                )
+                return
             self._toast(
                 "EFI 生成成功" if zh else "EFI Built Successfully",
                 str(res.get("result_dir")),

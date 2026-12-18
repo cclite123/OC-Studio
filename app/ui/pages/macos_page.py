@@ -247,6 +247,12 @@ class MacOSPage(ScrollArea):
             finally:
                 self._syncing = False
 
+        self.update_hardware_summary(snapshot)
+
+    def update_hardware_summary(self, snapshot: Dict[str, Any]) -> None:
+        self._last_snapshot = snapshot
+        zh = self.tr_mgr.is_zh
+        t = self.tr_mgr.t
         customized = snapshot.get("customized_hardware") or {}
         active_lines: List[str] = []
         gpus = list((customized.get("GPU") or {}).keys())
@@ -260,9 +266,9 @@ class MacOSPage(ScrollArea):
             active_lines.append(("• 声卡：" if zh else "• Audio: ") + ", ".join(sounds))
         if snapshot.get("audio_layout_id") is not None:
             active_lines.append(
-                f"• 声卡 Layout ID (alcid)：{snapshot['audio_layout_id']}（可在「高级定制」修改）"
+                f"• 声卡 Layout ID：{snapshot['audio_layout_id']}（可在「高级定制」修改）"
                 if zh
-                else f"• Audio Layout ID (alcid): {snapshot['audio_layout_id']} (editable in Customize)"
+                else f"• Audio Layout ID: {snapshot['audio_layout_id']} (editable in Customize)"
             )
         self.active_hw_body.setText(
             "\n".join(active_lines) if active_lines else ("暂无已启用设备信息。" if zh else "No active hardware summary.")

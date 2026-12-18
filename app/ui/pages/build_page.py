@@ -414,6 +414,15 @@ class BuildPage(ScrollArea):
         self.open_btn.setEnabled(bool(self._last_result_dir))
         zh = self.tr_mgr.is_zh
         self.step_bar.setValue(100)
+        validation = result.get("validation") or {}
+        if validation.get("passed") is False:
+            self.step_label.setText(
+                f"ocvalidate 校验失败，未覆盖原 EFI。诊断目录：{self._last_result_dir}"
+                if zh else f"ocvalidate failed. Original EFI unchanged. Diagnostics: {self._last_result_dir}"
+            )
+            self.checklist_card.hide()
+            self._render_validation(validation)
+            return
         self.step_label.setText(
             f"✓ 构建完成，已保存到：{self._last_result_dir}"
             if zh
@@ -495,7 +504,10 @@ class BuildPage(ScrollArea):
             show_output = True
         else:
             # Tool exists but produced no verdict (timed out / failed to start / crashed)
-            self.validation_title.setText(t("build.val_inconclusive", code=code_text))
+            if validation.get("timed_out"):
+                self.validation_title.setText("ocvalidate 校验超时" if self.tr_mgr.is_zh else "ocvalidate timed out")
+            else:
+                self.validation_title.setText(t("build.val_inconclusive", code=code_text))
             self.validation_title.setTextColor(QColor("#ea580c"), QColor("#fb923c"))
             show_output = True
 
