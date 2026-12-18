@@ -420,6 +420,18 @@ class CustomizePage(QWidget):
 
         self.smbios_list_layout.addStretch(1)
 
+    def update_audio_selection(self, info: Dict[str, Any]) -> None:
+        self.audio_info_label.setText(
+            self.tr_mgr.t("custom.audio_header", name=info["codec_name"], cid=info["codec_id"], lid=info["selected_id"])
+        )
+        button = self._audio_btn_group.button(info["selected_id"])
+        if button and not button.isChecked():
+            self._is_rebuilding = True
+            try:
+                button.setChecked(True)
+            finally:
+                self._is_rebuilding = False
+
     def _render_audio_layouts(self, adapter: Any) -> None:
         t = self.tr_mgr.t
         for btn in list(self._audio_btn_group.buttons()):
@@ -429,6 +441,8 @@ class CustomizePage(QWidget):
         parent = self.audio_scroll.widget()
 
         info = adapter.get_audio_codec_info()
+        self.audio_tip_label.setText(t("custom.audio_tip"))
+        self.audio_scroll.setEnabled(bool(info and info["enabled"]))
         if not info:
             self._audio_available = False
             self.audio_info_label.setText(t("custom.audio_none"))
@@ -437,11 +451,14 @@ class CustomizePage(QWidget):
             self.audio_list_layout.addStretch(1)
             return
 
-        self._audio_available = True
-        self.restore_audio_btn.setEnabled(not self._busy)
-        self.audio_info_label.setText(
-            t("custom.audio_header", name=info["codec_name"], cid=info["codec_id"], lid=info["selected_id"])
-        )
+        self._audio_available = info["enabled"]
+        self.restore_audio_btn.setEnabled(self._audio_available and not self._busy)
+        self.update_audio_selection(info)
+        if not self._audio_available:
+            self.audio_tip_label.setText(
+                "请先在驱动列表启用 AppleALC，才能应用 Layout ID。"
+                if self.tr_mgr.is_zh else "Enable AppleALC in Kexts to apply a Layout ID."
+            )
 
         for item in info["layouts"]:
             card = CardWidget(parent)
@@ -457,7 +474,7 @@ class CustomizePage(QWidget):
                     checked and (not self._is_rebuilding) and self.audio_layout_selected.emit(lid)
                 )
             )
-            self._audio_btn_group.addButton(rb)
+            self._audio_btn_group.addButton(rb, item["id"])
 
             comment_lbl = CaptionLabel(item["comment"], card)
             comment_lbl.setWordWrap(True)

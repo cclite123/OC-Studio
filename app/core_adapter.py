@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import io
+import json
 import os
 import re
 import shutil
@@ -260,6 +261,16 @@ class _ThreadLocalStdout:
                         sys.stdout = proxy._original
 
 
+def _input_path(path: str) -> str:
+    # Let the host OS interpret separators (UNC roots and literal POSIX backslashes).
+    return os.path.abspath(os.path.expanduser(path.strip().strip("\"'")))
+
+
+def _read_report(path: str) -> Any:
+    with open(path, encoding="utf-8-sig") as source:
+        return json.load(source)
+
+
 def _platform_tool_names(name: str) -> Tuple[str, ...]:
     if sys.platform == "win32":
         return (f"{name}.exe",)
@@ -361,6 +372,7 @@ class CoreAdapter:
             self.k = kext_maestro.KextMaestro()
             self.s = smbios.SMBIOS()
             self.v = report_validator.ReportValidator()
+            self.v.u.read_file = _read_report
             self.r = run.Run()
         self.s.script_dir = str(tools_dir)
 
@@ -746,7 +758,6 @@ class CoreAdapter:
             raise RuntimeError("一键硬件采集仅支持 Windows 系统，请从 Windows 导出 Report.json 后导入。")
 
         self.bridge.clear_recent()
-        self.bridge.clear_notices()
         with self._capture_stdout():
             hardware_sniffer = self.o.gather_hardware_sniffer()
             if not hardware_sniffer:
@@ -769,12 +780,48 @@ class CoreAdapter:
             acpi_dir = os.path.join(report_dir, "ACPI")
         return self.load_hardware_report(report_path, acpi_dir)
 
+    @contextmanager
+    def _import_session(self):
+        # Stage mutable upstream selections separately; tools and cancellation stay shared.
+        previous = vars(self).copy()
+        notices = list(self.bridge.notices)
+        try:
+            self.ac = copy.copy(self.ac)
+            self.ac.acpi = copy.copy(self.ac.acpi)
+            self.ac.patches = copy.deepcopy(self.ac.patches)
+            self.k = copy.copy(self.k)
+            self.k.kexts = copy.deepcopy(self.k.kexts)
+            self.c = copy.copy(self.c)
+            self.h = copy.copy(self.h)
+            self.v = copy.copy(self.v)
+            self._reset_acpi()
+            yield
+        except BaseException:
+            vars(self).update(previous)
+            self.bridge.notices[:] = notices
+            raise
+
+    def _reset_acpi(self) -> None:
+        self.ac.dsdt = None
+        self.ac.dsdt_patches = []
+        self.ac.acpi.acpi_tables = {}
+        self.ac.hardware_report = None
+        self.ac.disabled_devices = None
+        self.ac.acpi_directory = None
+        self.ac.smbios_model = None
+        self.ac.lpc_bus_device = None
+        self.acpi_dir = None
+
     def load_hardware_report(self, input_path: str, acpi_dir: Optional[str] = None) -> Dict[str, Any]:
+        with self._import_session():
+            return self._load_report(input_path, acpi_dir)
+
+    def _load_report(self, input_path: str, acpi_dir: Optional[str]) -> Dict[str, Any]:
         """Validate Report.json (or SysReport folder), auto-load ACPI if present, and run compatibility check."""
         self.bridge.clear_recent()
         self.bridge.clear_notices()
 
-        normalized = self.u.normalize_path(input_path)
+        normalized = _input_path(input_path)
         if os.path.isdir(normalized):
             candidate = os.path.join(normalized, "Report.json")
             if os.path.isfile(candidate):
@@ -793,12 +840,7 @@ class CoreAdapter:
             self.last_generated_config = None
             self.selected_audio_layout_id = None
 
-            # Reset ACPI tables and try auto-loading sibling ACPI folder
-            self.ac.dsdt = None
-            self.ac.acpi.acpi_tables = {}
-            self.acpi_dir = None
-
-            auto_acpi = acpi_dir
+            auto_acpi = _input_path(acpi_dir) if acpi_dir else None
             if not auto_acpi:
                 sibling_acpi = os.path.join(os.path.dirname(normalized), "ACPI")
                 if os.path.isdir(sibling_acpi):
@@ -808,6 +850,8 @@ class CoreAdapter:
                 self.ac.read_acpi_tables(auto_acpi)
                 if self.has_loaded_dsdt():
                     self.acpi_dir = auto_acpi
+                else:
+                    self._reset_acpi()
 
             # Run compatibility check
             self.org_hardware_report = copy.deepcopy(data)
@@ -834,17 +878,22 @@ class CoreAdapter:
         if not self.ac.acpi.acpi_tables:
             self.ac.dsdt = None
             return False
-        self.ac.dsdt = self.ac.acpi.get_dsdt_or_only()
+        self.ac.dsdt = self.ac.acpi.get_dsdt()
         return bool(self.ac.dsdt)
 
     def load_acpi_tables(self, path: str) -> bool:
         """Manually load an ACPI folder or DSDT.aml file."""
         self.bridge.clear_recent()
-        normalized = self.u.normalize_path(path)
-        with self._capture_stdout():
+        normalized = _input_path(path)
+        previous_ac = self.ac
+        previous_dir = self.acpi_dir
+        with self._import_session(), self._capture_stdout():
             self.ac.read_acpi_tables(normalized)
             ok = self.has_loaded_dsdt()
-            if ok:
+            if not ok:
+                self.ac = previous_ac
+                self.acpi_dir = previous_dir
+            else:
                 self.acpi_dir = normalized
                 if self.customized_hardware is not None:
                     self.ac.select_acpi_patches(self.customized_hardware, self.disabled_devices)
@@ -908,6 +957,10 @@ class CoreAdapter:
         if self.selected_audio_layout_id not in valid_ids:
             self.selected_audio_layout_id = info["default_id"]
 
+    def _applealc_enabled(self) -> bool:
+        index = self.kext_data.kext_index_by_name.get("AppleALC")
+        return index is not None and self.k.kexts[index].checked
+
     def get_audio_codec_info(self) -> Optional[Dict[str, Any]]:
         """Return detected AppleALC codec metadata and available layout IDs."""
         codec_name, codec_id, _ = self._find_audio_codec_and_controller(self.customized_hardware)
@@ -926,6 +979,7 @@ class CoreAdapter:
 
         return {
             "codec_name": codec_name,
+            "enabled": self._applealc_enabled(),
             "codec_id": codec_id,
             "default_id": default_id,
             "selected_id": current_id,
@@ -940,13 +994,18 @@ class CoreAdapter:
             ],
         }
 
-    def set_audio_layout_id(self, layout_id: int) -> None:
+    def set_audio_layout_id(self, layout_id: int) -> bool:
+        if not self._applealc_enabled():
+            return False
         self.selected_audio_layout_id = int(layout_id)
+        return True
 
     def _patched_select_audio_codec_layout(
         self, hardware_report: Dict[str, Any], config: Any = None, controller_required: bool = False
     ) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
         """Inject user's pre-selected audio layout ID without blocking during build."""
+        if not self._applealc_enabled():
+            return None, None
         try:
             for dev_props in config["DeviceProperties"]["Add"].values():
                 if dev_props.get("layout-id"):
@@ -1205,6 +1264,7 @@ class CoreAdapter:
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {
+                "timed_out": isinstance(exc, subprocess.TimeoutExpired),
                 "available": True, "passed": None, "exit_code": None, "output": str(exc), "issue_count": 0
             }
         output = "\n".join(part.strip() for part in (proc.stdout, proc.stderr) if part.strip())
@@ -1256,12 +1316,15 @@ class CoreAdapter:
         checked_states = [(patch, patch.checked) for patch in self.ac.patches if patch.name == "BATP"]
         if ec_enabler is not None:
             checked_states.append((ec_enabler, ec_enabler.checked))
+        published = False
         try:
-            return self._build_efi(ec_enabler)
-        except Exception:
-            for item, checked in checked_states:
-                item.checked = checked
-            raise
+            result = self._build_efi(ec_enabler)
+            published = result["published"]
+            return result
+        finally:
+            if not published:
+                for item, checked in checked_states:
+                    item.checked = checked
 
     def _build_efi(self, ec_enabler: Any) -> Dict[str, Any]:
         self.bridge.clear_recent()
@@ -1331,7 +1394,7 @@ class CoreAdapter:
                         config_data["ACPI"]["Delete"].extend(acpi_load.get("Delete", []))
                         config_data["ACPI"]["Patch"].extend(acpi_load.get("Patch", []))
 
-            config_data["ACPI"]["Patch"].extend(self.ac.dsdt_patches)
+                config_data["ACPI"]["Patch"].extend(self.ac.dsdt_patches)
             config_data["ACPI"]["Patch"] = self.ac.apply_acpi_patches(config_data["ACPI"]["Patch"])
 
             self._check_cancelled()
@@ -1372,21 +1435,27 @@ class CoreAdapter:
                 )
 
             self._check_cancelled()
-            self._publish_efi(staged_efi, target_efi)
+            published = validation["passed"] is not False
+            if published:
+                self._publish_efi(staged_efi, target_efi)
+                self.u.progress_bar(title, steps, len(steps), done=True)
+                self.bridge.push_log(f"OpenCore EFI 构建完成：{out_dir}")
+            else:
+                out_dir = tempfile.mkdtemp(prefix="ocvalidate-failed-", dir=out_dir)
+                staged_efi.rename(Path(out_dir) / "EFI")
+                self.bridge.push_log(f"未覆盖原 EFI，校验失败产物保存在：{out_dir}")
             self.last_original_config = original_config_snapshot
             self.last_generated_config = copy.deepcopy(config_data)
             config_file = os.path.join(out_dir, "EFI", "OC", "config.plist")
 
-            self.u.progress_bar(title, steps, len(steps), done=True)
-            self.bridge.push_log(f"OpenCore EFI 构建完成：{out_dir}")
-
-        if has_dsdt:
+        if has_dsdt and published:
             self.ac.acpi_directory = os.path.join(out_dir, "EFI", "OC", "ACPI")
 
         return {
             "result_dir": out_dir,
+            "published": published,
             "config_file": config_file,
-            "bios_requirements": self.check_bios_requirements(),
+            "bios_requirements": self.check_bios_requirements() if published else [],
             "needs_oclp": self.needs_oclp,
             "notices": list(self.bridge.notices),
             "original_config": self.last_original_config,
@@ -1460,7 +1529,7 @@ class CoreAdapter:
             "suggested_macos_version": self.suggested_macos_version,
             "needs_oclp": self.needs_oclp,
             "smbios_model": self.smbios_model,
-            "audio_layout_id": self.selected_audio_layout_id,
+            "audio_layout_id": self.selected_audio_layout_id if self._applealc_enabled() else None,
             "audio_codec": self.get_audio_codec_info(),
             "warnings": self.last_validation_warnings,
             "notices": list(self.bridge.notices),
